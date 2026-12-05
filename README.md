@@ -10,6 +10,7 @@ code, KQL scripts, Fabric items and a detailed README.
 |---|---|---|
 | [Power Mix Germany](real-time-intelligence-project-energy/) | Real-Time Intelligence: Eventstream, Eventhouse, Real-Time Dashboard, Activator, Data agent | Germany's power grid in real time: generation mix, renewable share, day-ahead prices, cross-border flows and grid frequency from the Energy-Charts API |
 | [KQL Performance](real-time-intelligence-kql-performance/) | Real-Time Intelligence: Eventhouse, KQL queryset, notebook | One bad KQL query, four optimization steps, 26 times faster – measured on 100 million rows |
+| [MLV Refresh Hints](data-engineering-mlv-refresh-hint/) | Data Engineering: Lakehouse, materialized lake views, notebook | Does an MLV stay incremental when the lookup table changes? LEFT vs. INNER JOIN, with and without refresh hint |
 
 More projects will be added over time.
 
