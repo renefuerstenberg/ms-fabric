@@ -121,6 +121,9 @@ ShopEvents
               Device = tostring(Payload.device), Price = todouble(Payload.price)
 }
 
+// Demo only: use "IsTransactional": true in production,
+// otherwise Purchases can lose data if the update policy fails.
+
 .alter table Purchases policy update
 @'[{"IsEnabled": true, "Source": "ShopEvents", "Query": "ExtractPurchases()", "IsTransactional": false}]'
 
