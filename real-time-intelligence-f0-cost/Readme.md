@@ -1,11 +1,11 @@
-# F0 for Real-Time Intelligence – what does an Eventhouse really cost?
+# Fabric F0 capacity for Real-Time Intelligence: cheap when idle, almost twice the price of F2 when streaming
 
 Microsoft Fabric F0 has zero capacity units. You pay only for what you use, billed on demand per CU hour.
 I tested it with an Eventhouse, 100 million rows and an Eventstream, and checked every cent in Azure Cost Management.
 
 This folder has the KQL scripts and all results, so you can run the same test with your own F0 capacity.
 
-Blog article: [renefuerstenberg.de](https://renefuerstenberg.de)
+Blog article: [Fabric F0 capacity for Real-Time Intelligence: cheap when idle, almost twice the price of F2 when streaming](https://renefuerstenberg.de/microsoftfabric/fabric-f0-real-time-intelligence-eventhouse-cost/)
 
 ![On-demand Compute in the Capacity Metrics app, 2026-12-14 to 2026-12-18](images/on-demand-compute_14-18dec.png)
 
