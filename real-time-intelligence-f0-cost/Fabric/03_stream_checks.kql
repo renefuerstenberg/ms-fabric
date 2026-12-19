@@ -1,0 +1,20 @@
+// ============================================================
+// F0 test – checks for the Eventstream test (day 4)
+// Eventstream with the sample data "Bicycles", direct ingestion
+// into the table Bicycles of the Eventhouse.
+// ============================================================
+
+// Rows in the table
+Bicycles
+| count
+
+// Rows per ingestion hour (UTC).
+// The sample sends 10 events per second = 36,000 per hour.
+// A gap shows when the Eventhouse was blocked by its spend limit,
+// a peak shows when it caught up the events from the Eventstream.
+Bicycles
+| summarize Rows = count() by Hour = bin(ingestion_time(), 1h)
+| order by Hour asc
+
+// Clean up test tables from failed "Get data" attempts (if any)
+// .drop tables (BicyclesTest, BicyclesTest2) ifexists

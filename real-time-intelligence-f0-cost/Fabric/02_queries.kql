@@ -1,0 +1,49 @@
+// ============================================================
+// F0 test – queries A–D on the F0 Eventhouse (day 3)
+// Same queries as the native variant in the Query Acceleration test.
+// Run EVERY query 5 times. Note the start and end time, so you can find the CU hours per hour in the Capacity Metrics app.
+// ============================================================
+
+let _tag = "F0-TEST A";
+ShopEvents
+| where Timestamp >= datetime(2026-11-09)
+| summarize Events = count() by EventType
+
+let _tag = "F0-TEST B";
+ShopEvents
+| where Timestamp >= datetime(2026-11-09)
+| where EventType == "purchase" and Message has "confirmed"
+| where Payload has "mobile"
+| where tostring(Payload.device) == "mobile"
+| project SessionId, UserId, ProductId, Price = todouble(Payload.price)
+| lookup kind=inner (Products | project ProductId, Category) on ProductId
+| join kind=inner hint.strategy=broadcast (Users | project UserId, Segment) on UserId
+| summarize Revenue = round(sum(Price), 2), BuyingSessions = count_distinct(SessionId) by Category, Segment
+| order by Revenue desc
+
+let _tag = "F0-TEST C";
+ShopEvents
+| where SessionId == "S2500000"
+| project Timestamp, EventType, UserId, ProductId
+
+let _tag = "F0-TEST D";
+ShopEvents
+| where EventType == "purchase"
+| summarize Purchases = count() by Country
+
+
+// ------------------------------------------------------------
+// Medians (compare with the F64 trial: A 0.03 s, B 0.70 s, C 0.00 s, D 0.06 s)
+// ------------------------------------------------------------
+.show queries
+| where StartedOn > ago(1d) and Text contains "F0-TEST" and not(Text startswith ".show")
+| extend Test = extract(@"F0-TEST (\w+)", 1, Text)
+| where State == "Completed"
+| summarize Runs          = count(),
+            First         = min(StartedOn),
+            Last          = max(StartedOn),
+            Duration_s    = round(percentile(Duration / 1s, 50), 2),
+            Cpu_s         = round(percentile(TotalCpu / 1s, 50), 2),
+            MemoryPeak_MB = round(percentile(MemoryPeak / 1024.0 / 1024.0, 50), 0)
+    by Test
+| order by Test asc

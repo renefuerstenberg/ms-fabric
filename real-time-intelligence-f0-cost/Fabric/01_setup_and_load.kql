@@ -1,0 +1,167 @@
+// ============================================================
+// F0 test – create the test data directly in KQL
+// Database: eh_f0test (any Eventhouse KQL database works)
+//
+//   ShopEvents 100,000,000 web shop events, 2026-08-18 to 2026-11-15 (90 days)
+//   Users      1,000,000
+//   Products   1,000
+//
+// Run block by block in a KQL queryset (select a block, then Run).
+// Run the 10 load commands one after the other, not as one script:
+// a long script lost the client connection after about 33 minutes.
+// ============================================================
+
+
+// ------------------------------------------------------------
+// 1) Tables
+// ------------------------------------------------------------
+.create table ShopEvents (
+    Timestamp:     datetime,
+    EventTimeUnix: long,
+    EventId:       string,
+    SessionId:     string,
+    UserId:        string,
+    EventType:     string,
+    Url:           string,
+    ProductId:     int,
+    Country:       string,
+    Payload:       dynamic,
+    Message:       string,
+    DurationMs:    int
+)
+
+.create table Users (UserId: string, Segment: string, SignupDate: datetime, HomeCountry: string)
+
+.create table Products (ProductId: int, Name: string, Category: string, ListPrice: real)
+
+
+// ------------------------------------------------------------
+// 2) Products (1,000) and Users (1,000,000)
+// ------------------------------------------------------------
+.set-or-append Products <|
+    let categories = dynamic(["Electronics", "Home", "Kitchen", "Sports", "Books",
+                              "Garden", "Toys", "Fashion", "Beauty", "Office"]);
+    range ProductId from 1 to 1000 step 1
+    | project ProductId  = toint(ProductId),
+              Name       = strcat("Product ", ProductId),
+              Category   = tostring(categories[(ProductId - 1) % 10]),
+              ListPrice  = round(5 + rand() * 295, 2)
+
+.set-or-append Users <|
+    let segments  = dynamic(["New", "Regular", "Loyal", "VIP"]);
+    let countries = dynamic(["DE", "AT", "CH", "NL", "FR", "BE", "PL", "DK", "IT", "ES"]);
+    range id from 0 to 999999 step 1
+    | project UserId      = strcat("U", id),
+              Segment     = tostring(segments[toint(rand() * 4)]),
+              SignupDate  = datetime(2026-08-18) - 1095d + toint(rand() * 1095) * 1d,
+              HomeCountry = tostring(countries[toint(rand() * 10)])
+
+Products | count   // 1,000
+Users    | count   // 1,000,000
+
+
+// ------------------------------------------------------------
+// 3) ShopEvents – function + 10 load commands (10 million rows each)
+// ------------------------------------------------------------
+// Function: 10 million web shop events per call (k = 0 … 9)
+.create-or-alter function with (folder = "F0Test")
+GenShopEvents(k: long) {
+    // 2026-08-18 00:00 UTC in microseconds
+    let startUs = 1787011200000000;
+    // 90 days / 100 million rows
+    let stepUs = 77760;
+    let browsers = dynamic(["Edge", "Chrome", "Firefox", "Safari"]);
+    let referrers = dynamic(["google", "newsletter",
+                             "instagram", "direct", "partner"]);
+    let countries = dynamic(["DE", "AT", "CH", "NL", "FR",
+                             "BE", "PL", "DK", "IT", "ES"]);
+    range id from k * 10000000 to (k + 1) * 10000000 - 1 step 1
+    | extend Us = startUs + id * stepUs
+    | extend r = rand()
+    | extend EventType = case(
+          r < 0.70,  "page_view",
+          r < 0.85,  "search",
+          r < 0.93,  "add_to_cart",
+          r < 0.97,  "checkout",
+          r < 0.995, "purchase",
+                     "error")
+    | extend UserId    = strcat("U", toint(rand() * 1000000)),
+             ProductId = toint(rand() * 1000 + 1),
+             IsMobile  = rand() < 0.6,
+             OrderNo   = strcat("O", id)
+    | project
+        Timestamp     = unixtime_microseconds_todatetime(Us),
+        EventTimeUnix = Us / 1000,
+        EventId       = tostring(new_guid()),
+        SessionId     = strcat("S", id / 20),
+        UserId,
+        EventType,
+        Url = case(
+            EventType == "purchase",
+                strcat("https://shop.example.com/checkout/confirm",
+                       "?order=", OrderNo),
+            EventType == "search",
+                strcat("https://shop.example.com/search?q=item",
+                       ProductId),
+            strcat("https://shop.example.com/product/", ProductId)),
+        ProductId,
+        Country = tostring(countries[toint(rand() * 10)]),
+        Payload = bag_pack(
+            "device",   iff(IsMobile, "mobile", "desktop"),
+            "browser",  tostring(browsers[toint(rand() * 4)]),
+            "os",       iff(IsMobile,
+                            iff(rand() < 0.5, "Android", "iOS"),
+                            "Windows"),
+            "price",    round(5 + rand() * 295, 2),
+            "referrer", tostring(referrers[toint(rand() * 5)])),
+        Message = case(
+            EventType == "purchase",
+                strcat("Order ", OrderNo,
+                       " confirmed for user ", UserId),
+            EventType == "error",
+                strcat("ERROR 504 timeout while loading product ",
+                       ProductId),
+            strcat("User ", UserId, " ", EventType,
+                   " product ", ProductId)),
+        DurationMs = toint(rand() * 3000)
+}
+
+// Load: one command per block, one after the other.
+// Check progress with .show commands (duration and CPU per block).
+.set-or-append ShopEvents <| GenShopEvents(0)
+
+.set-or-append ShopEvents <| GenShopEvents(1)
+
+.set-or-append ShopEvents <| GenShopEvents(2)
+
+.set-or-append ShopEvents <| GenShopEvents(3)
+
+.set-or-append ShopEvents <| GenShopEvents(4)
+
+.set-or-append ShopEvents <| GenShopEvents(5)
+
+.set-or-append ShopEvents <| GenShopEvents(6)
+
+.set-or-append ShopEvents <| GenShopEvents(7)
+
+.set-or-append ShopEvents <| GenShopEvents(8)
+
+.set-or-append ShopEvents <| GenShopEvents(9)
+
+
+.show commands
+| where StartedOn > ago(1d) and Text startswith ".set-or-append ShopEvents"
+| project StartedOn, Duration, TotalCpu, State, Text
+| order by StartedOn asc
+
+
+// ------------------------------------------------------------
+// 4) Check – expect 100,000,000 rows, 2026-08-18 to 2026-11-15 23:59,
+//    about 2.5 million purchases (2.5 %)
+// ------------------------------------------------------------
+ShopEvents
+| summarize Rows = count(), From = min(Timestamp), To = max(Timestamp),
+            Purchases = countif(EventType == "purchase")
+
+.show table ShopEvents details
+| project TotalRowCount, TotalExtents, TotalExtentSize, TotalOriginalSize
