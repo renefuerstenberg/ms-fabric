@@ -15,10 +15,12 @@ Blog article: [Fabric F0 capacity for Real-Time Intelligence: cheap when idle, a
 |---|---|---|
 | 1 | Load 100 million rows into the Eventhouse | 0.85 € |
 | 2 | Leave the Eventhouse idle | no compute, only storage: 0.11 € per day for 14 GB |
-| 3 | Run 4 queries, 5 times each | about half a cent per run, as fast as on an F64 |
+| 3 | Run 4 queries, 5 times each | 20 queries in about two minutes: 0.10 €, about as fast as on an F64 |
 | 4 | Stream sample data with Eventstream for 24 hours | 15.06 € per day (calculated from the bill), blocked after about 21 hours by the spend limit, no data lost |
 
-The whole test cost 16.69 €. On an F2 one day costs 8.31 €. Below 35.3 Eventhouse CU hours per day F0 is cheaper, above it F2 wins.
+The whole test cost 16.69 €. On an F2 one day costs 8.31 €. Below 35.3 Eventhouse CU hours per day F0 is cheaper, above it F2 wins, as long as the load fits into 2 CUs. The stream used about 2.4 CUs on average; I didn't test if an F2 can carry it (an F4 costs 16.63 € per day).
+
+An Eventhouse is billed by UpTime (active seconds × virtual cores), not per query: see [Eventhouse and KQL Database consumption](https://learn.microsoft.com/fabric/real-time-analytics/kql-database-consumption).
 
 All numbers: [results/results.md](results/results.md)
 

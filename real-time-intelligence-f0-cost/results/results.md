@@ -59,7 +59,7 @@ The storage values of this day went up between the first export (2026-12-15) and
 | C – one session | 0.01 s | 0.00 s |
 | D – full scan | 0.10 s | 0.06 s |
 
-Metrics app: 18:00 = 0.08 CU h (before the first query), 19:00 = 0.38 CU h. Bill for 2026-12-16: Eventhouse compute 0.1008 € = 0.43 CU h, about half a cent per run.
+Metrics app: 18:00 = 0.08 CU h (before the first query), 19:00 = 0.38 CU h. Bill for 2026-12-16: Eventhouse compute 0.1008 € = 0.43 CU h for 20 runs in about two minutes. An Eventhouse is billed by UpTime, not per query, so this is the cost of the time it was awake. A single query was not tested.
 
 ## Day 4 – Eventstream, 24 hours (2026-12-17 08:38 to 2026-12-18 08:28)
 
@@ -75,10 +75,11 @@ Limits: Real-Time Intelligence 48 (raised to 72 at 12:13), Eventhouse stayed at 
 | 12:00 to 2026-12-18 05:00 | about 2.2 every hour | about 0.24 every hour |
 | 2026-12-18 06:00 | 0.23 (limit reached) | 0.19 |
 | 07:00 | 0 | 0.26 |
-| 08:00 (until 08:28) | 0 | 0.11 |
+| 08:00 (paused at 08:28, then limit raised) | 0.23 | 0.23 |
 
 - Around 06:00 the Eventhouse was blocked by its limit of 48 CU h. Even `Bicycles | count` failed: "Unable to complete the action because your organization's Fabric compute capacity has exceeded its limits."
-- The Eventstream kept running and kept costing.
+- The Eventstream kept running and kept costing. After the pause at 08:28 the flat charge went on until the Eventstream was deleted: Metrics app 0.19, 0.27 and 0.22 CU h in the hours 09 to 11, 0 from 12:00.
+- The values for 08:00 were first read at about 08:30, before the hour was complete (0 and 0.11). The final values are 0.23 and 0.23.
 - After raising the Eventhouse limit to 72, the Eventhouse caught up all events.
 
 Rows per ingestion hour (UTC):
