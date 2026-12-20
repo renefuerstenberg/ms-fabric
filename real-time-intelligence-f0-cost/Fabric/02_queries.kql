@@ -1,6 +1,6 @@
 // ============================================================
 // F0 test – queries A–D on the F0 Eventhouse (day 3)
-// Same queries as the native variant in the Query Acceleration test.
+// Four test queries (A–D), five runs each. Same data as in the KQL performance test.
 // Run EVERY query 5 times. Note the start and end time, so you can find the CU hours per hour in the Capacity Metrics app.
 // ============================================================
 
