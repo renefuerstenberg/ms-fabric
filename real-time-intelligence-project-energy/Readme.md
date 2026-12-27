@@ -280,7 +280,7 @@ All settings except the connection string are optional; the defaults are built i
 **After a long API outage** (example: Energy-Charts returned HTTP 503 from 24 to 27 Dec 2026):
 find the gap with a count per day in `energy_raw` and `frequency_raw`, set `GAPFILL_FROM` /
 `GAPFILL_TO` (and `HTTP_READ_TIMEOUT` = `60`), watch `GapFill progress: x of y chunks done` in
-Application Insights and delete the settings after `GapFill complete`. Details:
+Application Insights. Progress is shared through a blob in the Function App storage; EnergyBackfill pauses while GapFill runs. After `GapFill complete` nothing more happens (removing the settings is optional). Details:
 [energy-ingest/README.md](energy-ingest/README.md#close-a-gap-after-a-longer-api-outage).
 
 `host.json` sets `functionTimeout` to **4 minutes**. Timer triggers never run the same function

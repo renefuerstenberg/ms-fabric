@@ -56,10 +56,13 @@ After an outage of several days that runs into the read timeout. Use GapFill ins
    Optional while the API is slow: `HTTP_READ_TIMEOUT` = `60`.
 3. GapFill runs every 5 minutes and loads public_power (6 h), cbpf and price (1 day) and
    frequency (1 h) chunk by chunk. A failed chunk is skipped and tried again in the next run; after 3 failed runs (`GAPFILL_MAX_ATTEMPTS`) it is given up and logged as error `giving up on this chunk` – check those ranges afterwards. Progress shows in the log: `GapFill progress: 30 of 94 chunks done`.
-4. When the log says `GapFill complete`, delete `GAPFILL_FROM` and `GAPFILL_TO` (and `HTTP_READ_TIMEOUT`).
+4. When the log says `GapFill complete`, EnergyBackfill starts again by itself. Optional: delete `GAPFILL_FROM` and `GAPFILL_TO` (and `HTTP_READ_TIMEOUT`).
 
 Optional: `GAPFILL_ENDPOINTS` (e.g. `frequency` if the energy data is already complete),
 `GAPFILL_ENERGY_HOURS`, `GAPFILL_FREQ_HOURS` (chunk size), `GAPFILL_BUDGET_SECONDS` (time per run, default 150 s).
 A new chunk is only started if a slow request (2 attempts x `HTTP_READ_TIMEOUT`) still fits into the
-`functionTimeout` of 4 min. Progress is kept in memory and in a file in `/tmp`, so it survives a restart
-of the Python worker; on a new instance GapFill starts again at `GAPFILL_FROM` (duplicates are harmless).
+`functionTimeout` of 4 min. Progress is kept in a blob (container `gapfill`) in the Function App's own storage account
+(`AzureWebJobsStorage`), so all instances share it – Flex Consumption runs the timer on changing instances.
+If the storage cannot be reached, a file in `/tmp` is used per instance. While GapFill is not complete,
+EnergyBackfill skips its runs, so both do not compete for the API rate limit. After `GapFill complete`
+nothing more happens; removing the settings is optional.

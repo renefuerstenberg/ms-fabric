@@ -278,6 +278,10 @@ BACKFILL_ENDPOINTS = ["public_power", "cbpf"]
 def EnergyBackfill(timer: func.TimerRequest) -> None:
     if timer.past_due:
         logging.warning("EnergyBackfill is running late")
+    if gapfill_active():
+        # Do not compete with GapFill for the API rate limit; GapFill loads the range anyway
+        logging.info("EnergyBackfill skipped – GapFill is still running")
+        return
 
     today = datetime.now(timezone.utc).astimezone(LOCAL_TZ).date()
     start_day = (today - timedelta(days=BACKFILL_DAYS - 1)).isoformat()
@@ -445,30 +449,96 @@ GAPFILL_ENDPOINTS = {e.strip() for e in os.getenv("GAPFILL_ENDPOINTS", "public_p
 # A chunk can take up to 2 attempts x read timeout (+ 5 s pause each). A new chunk is only
 # started if that worst case still fits into functionTimeout (240 s) with a safety margin.
 _GAPFILL_LAST_START = min(GAPFILL_BUDGET_SECONDS, 225 - 2 * (HTTP_TIMEOUT[1] + 5))
-# Progress is also written to a file in /tmp, so it survives a restart of the Python
-# worker (e.g. after a timeout) on the same instance.
-_GAPFILL_STATE = "/tmp/gapfill_" + hashlib.sha1(
-    f"{GAPFILL_FROM}|{GAPFILL_TO}|{sorted(GAPFILL_ENDPOINTS)}".encode()).hexdigest()[:12] + ".json"
+# Progress is kept in a blob in the Function App's own storage account (AzureWebJobsStorage),
+# so all instances share it (Flex Consumption runs the timer on changing instances).
+# If the storage cannot be reached, a file in /tmp is used as fallback (per instance).
+_GAPFILL_KEY = hashlib.sha1(
+    f"{GAPFILL_FROM}|{GAPFILL_TO}|{sorted(GAPFILL_ENDPOINTS)}".encode()).hexdigest()[:12]
+_GAPFILL_STATE = f"/tmp/gapfill_{_GAPFILL_KEY}.json"
+_GAPFILL_CONTAINER = "gapfill"
 _gapfill_done: set[str] = set()
 _gapfill_failures: dict[str, int] = {}
+_gapfill_blob = None  # cached BlobClient (or False if storage is not usable)
+
+
+def _gapfill_blob_client():
+    """BlobClient for the progress blob – connection string or identity-based storage."""
+    global _gapfill_blob
+    if _gapfill_blob is not None:
+        return _gapfill_blob or None
+    try:
+        from azure.storage.blob import BlobServiceClient
+        conn = os.getenv("AzureWebJobsStorage", "")
+        if conn and "AccountName=" in conn:
+            service = BlobServiceClient.from_connection_string(conn)
+        else:
+            from azure.identity import DefaultAzureCredential
+            uri = os.getenv("AzureWebJobsStorage__blobServiceUri") or \
+                f"https://{os.environ['AzureWebJobsStorage__accountName']}.blob.core.windows.net"
+            credential = DefaultAzureCredential(
+                managed_identity_client_id=os.getenv("AzureWebJobsStorage__clientId"))
+            service = BlobServiceClient(account_url=uri, credential=credential)
+        container = service.get_container_client(_GAPFILL_CONTAINER)
+        try:
+            container.create_container()
+        except Exception:  # already exists
+            pass
+        _gapfill_blob = container.get_blob_client(f"{_GAPFILL_KEY}.json")
+    except Exception as error:
+        logging.warning("GapFill: storage for progress not usable (%s) – using /tmp", error)
+        _gapfill_blob = False
+    return _gapfill_blob or None
 
 
 def _gapfill_load() -> None:
+    raw = None
+    blob = _gapfill_blob_client()
+    if blob is not None:
+        try:
+            raw = blob.download_blob().readall()
+        except Exception:
+            raw = None  # no progress yet
+    if raw is None:
+        try:
+            with open(_GAPFILL_STATE, "rb") as f:
+                raw = f.read()
+        except OSError:
+            return
     try:
-        with open(_GAPFILL_STATE, encoding="utf-8") as f:
-            state = json.load(f)
-        _gapfill_done.update(state.get("done", []))
-        _gapfill_failures.update(state.get("failures", {}))
-    except (OSError, ValueError):
-        pass
+        state = json.loads(raw)
+    except ValueError:
+        return
+    _gapfill_done.update(state.get("done", []))
+    for key, count in state.get("failures", {}).items():
+        _gapfill_failures[key] = max(count, _gapfill_failures.get(key, 0))
 
 
 def _gapfill_save() -> None:
+    data = json.dumps({"done": sorted(_gapfill_done), "failures": _gapfill_failures})
+    blob = _gapfill_blob_client()
+    if blob is not None:
+        try:
+            blob.upload_blob(data, overwrite=True)
+            return
+        except Exception as error:
+            logging.warning("GapFill: could not save progress to storage: %s", error)
     try:
         with open(_GAPFILL_STATE, "w", encoding="utf-8") as f:
-            json.dump({"done": sorted(_gapfill_done), "failures": _gapfill_failures}, f)
+            f.write(data)
     except OSError as error:
         logging.warning("GapFill: could not save progress: %s", error)
+
+
+def gapfill_active() -> bool:
+    """True while a GapFill range is set and not complete yet (EnergyBackfill pauses then)."""
+    if not (GAPFILL_FROM and GAPFILL_TO):
+        return False
+    try:
+        chunks = _gapfill_chunks(_parse_utc(GAPFILL_FROM), _parse_utc(GAPFILL_TO))
+    except ValueError:
+        return False
+    _gapfill_load()
+    return any(c[0] not in _gapfill_done for c in chunks)
 
 
 def _parse_utc(value: str) -> datetime:
@@ -515,7 +585,7 @@ def GapFill(timer: func.TimerRequest) -> None:
     chunks = _gapfill_chunks(start, end)
     todo = [c for c in chunks if c[0] not in _gapfill_done]
     if not todo:
-        logging.info("GapFill complete: %s..%s (%d chunks) – remove GAPFILL_FROM/GAPFILL_TO",
+        logging.info("GapFill complete: %s..%s (%d chunks) – nothing left to do; GAPFILL_FROM/GAPFILL_TO can be removed",
                      GAPFILL_FROM, GAPFILL_TO, len(chunks))
         return
 
