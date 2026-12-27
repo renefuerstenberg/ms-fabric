@@ -13,6 +13,9 @@ Functions in this app (all timer triggers, schedules in UTC):
                                      corrections and close gaps
   - EnergyPriceIngest  every 15 min  day-ahead prices DE-LU (today + tomorrow)
   - FrequencyIngest    every minute  grid frequency, 1 value per second
+  - GapFill            every 5 min   only active while GAPFILL_FROM/GAPFILL_TO are set:
+                                     reloads a fixed time range in small chunks
+                                     (after a longer API outage)
 
 API endpoints used:
   - /v2/public_power  Net public power generation per source (MW, 15-min grid)
@@ -53,8 +56,9 @@ COUNTRY = os.getenv("ENERGY_COUNTRY", "de")
 # How far back every EnergyIngest run queries. Chosen generously so that
 # quarter-hours filled in or corrected later are picked up again.
 LOOKBACK_HOURS = int(os.getenv("ENERGY_LOOKBACK_HOURS", "6"))
-# (connect, read) in seconds – a hanging API connection must never block a run
-HTTP_TIMEOUT = (10, 25)
+# (connect, read) in seconds – a hanging API connection must never block a run.
+# HTTP_READ_TIMEOUT can be raised for a while if the API is slow (e.g. after an outage).
+HTTP_TIMEOUT = (10, int(os.getenv("HTTP_READ_TIMEOUT", "25")))
 MAX_RETRY_AFTER_SECONDS = 60  # Longer waits are skipped until the next run
 USER_AGENT = "EnergyIngest/1.0 (Fabric RTI)"
 LOCAL_TZ = ZoneInfo("Europe/Berlin")  # The API's day format refers to local time
@@ -411,3 +415,100 @@ def FrequencyIngest(timer: func.TimerRequest) -> None:
     _freq_sent.difference_update({t for t in _freq_sent if t < cutoff})
     logging.info("FrequencyIngest: %d new second values sent (available until %s)",
                  sent, envelope.get("available_until"))
+
+
+# ---------------------------------------------------------------------------
+# GapFill – reload a fixed time range after a longer outage (every 5 minutes)
+# ---------------------------------------------------------------------------
+# Only active while GAPFILL_FROM and GAPFILL_TO are set (UTC, e.g.
+# 2026-12-23T23:00Z). EnergyBackfill always counts back from "now" and asks
+# for the whole range in one request – after a long outage that runs into the
+# read timeout. GapFill splits the range into small chunks:
+#   public_power   GAPFILL_ENERGY_HOURS (default 12 h) per request
+#   cbpf, price    one local day per request
+#   frequency      GAPFILL_FREQ_HOURS (default 1 h) per request
+# Every chunk is sent right away. A run stops after GAPFILL_BUDGET_SECONDS
+# and the next run continues with the next chunk (progress is kept in the
+# instance's memory; after a restart it starts again at GAPFILL_FROM –
+# duplicates are removed by energy_latest and frequency_1s).
+# When the log says "GapFill complete", remove both settings again.
+GAPFILL_FROM = os.getenv("GAPFILL_FROM", "").strip()
+GAPFILL_TO = os.getenv("GAPFILL_TO", "").strip()
+GAPFILL_ENERGY_HOURS = int(os.getenv("GAPFILL_ENERGY_HOURS", "12"))
+GAPFILL_FREQ_HOURS = int(os.getenv("GAPFILL_FREQ_HOURS", "1"))
+GAPFILL_BUDGET_SECONDS = int(os.getenv("GAPFILL_BUDGET_SECONDS", "150"))
+_gapfill_done: set[str] = set()
+
+
+def _parse_utc(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _gapfill_chunks(start: datetime, end: datetime) -> list[tuple[str, str, dict]]:
+    """All requests for the range: (key, endpoint, params)."""
+    fmt = "%Y-%m-%dT%H:%MZ"
+    chunks = []
+    t = start
+    while t < end:
+        t2 = min(t + timedelta(hours=GAPFILL_ENERGY_HOURS), end)
+        chunks.append(("public_power", {"country": COUNTRY, "start": t.strftime(fmt), "end": t2.strftime(fmt)}))
+        t = t2
+    day, last_day = start.astimezone(LOCAL_TZ).date(), end.astimezone(LOCAL_TZ).date()
+    while day <= last_day:
+        chunks.append(("cbpf", {"country": COUNTRY, "start": day.isoformat(), "end": day.isoformat()}))
+        chunks.append(("price", {"bzn": BIDDING_ZONE, "start": day.isoformat(), "end": day.isoformat()}))
+        day += timedelta(days=1)
+    t = start
+    while t < end:
+        t2 = min(t + timedelta(hours=GAPFILL_FREQ_HOURS), end)
+        chunks.append(("frequency", {"region": FREQ_REGION, "start": t.strftime(fmt), "end": t2.strftime(fmt)}))
+        t = t2
+    return [(f"{ep}|{json.dumps(par, sort_keys=True)}", ep, par) for ep, par in chunks]
+
+
+# Minute 2/7/12/..., second 40: offset from the other functions
+@app.timer_trigger(schedule="40 2/5 * * * *", arg_name="timer",
+                   run_on_startup=False, use_monitor=True)
+def GapFill(timer: func.TimerRequest) -> None:
+    if not (GAPFILL_FROM and GAPFILL_TO):
+        return
+    try:
+        start, end = _parse_utc(GAPFILL_FROM), _parse_utc(GAPFILL_TO)
+    except ValueError:
+        logging.error("GapFill: GAPFILL_FROM/GAPFILL_TO are not valid UTC timestamps (%s, %s)",
+                      GAPFILL_FROM, GAPFILL_TO)
+        return
+
+    chunks = _gapfill_chunks(start, end)
+    todo = [c for c in chunks if c[0] not in _gapfill_done]
+    if not todo:
+        logging.info("GapFill complete: %s..%s (%d chunks) – remove GAPFILL_FROM/GAPFILL_TO",
+                     GAPFILL_FROM, GAPFILL_TO, len(chunks))
+        return
+
+    started = time.monotonic()
+    with requests.Session() as session:
+        session.headers["User-Agent"] = USER_AGENT
+        for key, endpoint, params in todo:
+            if time.monotonic() - started > GAPFILL_BUDGET_SECONDS:
+                break
+            envelope = fetch_api(session, endpoint, params)
+            if envelope is None:
+                logging.warning("GapFill: %s %s failed – retry in the next run", endpoint, params)
+                break
+            if endpoint == "frequency":
+                events = _frequency_events(envelope)
+            else:
+                events = envelope_to_events(envelope)
+                if endpoint == "price":
+                    for event in events:
+                        event["endpoint"] = "price"
+                        event["is_forecast"] = False
+            sent = send_to_eventstream(events)
+            _gapfill_done.add(key)
+            logging.info("GapFill %s %s..%s: %d events sent", endpoint,
+                         params.get("start"), params.get("end"), sent)
+
+    left = len([c for c in chunks if c[0] not in _gapfill_done])
+    logging.info("GapFill progress: %d of %d chunks done, %d left",
+                 len(chunks) - left, len(chunks), left)

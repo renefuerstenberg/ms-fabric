@@ -9,6 +9,7 @@ Eventstream *PowerMix Stream*. Full project documentation: [../Readme.md](../Rea
 | EnergyBackfill | every 3 h | public_power + cbpf (last 3 days), frequency (last 9 h) |
 | EnergyPriceIngest | every 15 min | day-ahead prices DE-LU (today + tomorrow) |
 | FrequencyIngest | every minute | grid frequency per second |
+| GapFill | every 5 min | only while `GAPFILL_FROM`/`GAPFILL_TO` are set: reloads a fixed range in small chunks |
 
 ## Run locally
 
@@ -44,3 +45,18 @@ code – see `local.settings.json.example` and the table in [../Readme.md](../Re
 
 `local.settings.json` contains the connection string and must never be committed
 (it is listed in `.gitignore`).
+
+## Close a gap after a longer API outage
+
+EnergyBackfill always counts back from now and asks for the whole range in one request.
+After an outage of several days that runs into the read timeout. Use GapFill instead:
+
+1. Find the gap (UTC), e.g. with a count per day in `energy_raw` and `frequency_raw`.
+2. Set the app settings `GAPFILL_FROM` and `GAPFILL_TO`, e.g. `2026-12-23T23:00Z` and `2026-12-27T06:00Z`.
+   Optional while the API is slow: `HTTP_READ_TIMEOUT` = `60`.
+3. GapFill runs every 5 minutes and loads public_power (12 h), cbpf and price (1 day) and
+   frequency (1 h) chunk by chunk. Progress shows in the log: `GapFill progress: 30 of 94 chunks done`.
+4. When the log says `GapFill complete`, delete `GAPFILL_FROM` and `GAPFILL_TO` (and `HTTP_READ_TIMEOUT`).
+
+Optional: `GAPFILL_ENERGY_HOURS`, `GAPFILL_FREQ_HOURS` (chunk size), `GAPFILL_BUDGET_SECONDS` (time per run, default 150 s;
+`functionTimeout` is 4 min).
