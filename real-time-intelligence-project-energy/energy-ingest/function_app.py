@@ -13,9 +13,9 @@ Functions in this app (all timer triggers, schedules in UTC):
                                      corrections and close gaps
   - EnergyPriceIngest  every 15 min  day-ahead prices DE-LU (today + tomorrow)
   - FrequencyIngest    every minute  grid frequency, 1 value per second
-  - GapFill            every 5 min   only active while GAPFILL_FROM/GAPFILL_TO are set:
-                                     reloads a fixed time range in small chunks
-                                     (after a longer API outage)
+  - GapFill            every 5 min   after a longer API outage: reloads the missing
+                                     range in small chunks. The range is detected
+                                     automatically (or set via GAPFILL_FROM/GAPFILL_TO)
 
 API endpoints used:
   - /v2/public_power  Net public power generation per source (MW, 15-min grid)
@@ -227,6 +227,7 @@ def EnergyIngest(timer: func.TimerRequest) -> None:
     end_day = today.isoformat()
 
     all_events: list[dict] = []
+    public_power_ok = False
     with requests.Session() as session:
         session.headers["User-Agent"] = USER_AGENT
         for endpoint, range_type in ENDPOINTS.items():
@@ -249,12 +250,16 @@ def EnergyIngest(timer: func.TimerRequest) -> None:
             if envelope.get("deprecated"):
                 logging.warning("Endpoint %s is marked as deprecated", endpoint)
 
+            if endpoint == "public_power":
+                public_power_ok = True
             events = envelope_to_events(envelope)
             logging.info("%s: %d values (available until %s)",
                          endpoint, len(events), envelope.get("available_until"))
             all_events.extend(events)
 
     sent = send_to_eventstream(all_events)
+    if public_power_ok:
+        note_success("energy")
     logging.info("EnergyIngest finished: %d events sent to Eventstream", sent)
 
 
@@ -374,7 +379,8 @@ def EnergyPriceIngest(timer: func.TimerRequest) -> None:
 # remembered in the instance's memory and skipped; seconds that the API
 # delivers late are therefore still captured. After a restart the whole
 # window is sent again – duplicates are removed by frequency_1s.
-# Longer outages are repaired by EnergyBackfill (last 9 h, every 3 h).
+# Longer outages are repaired by EnergyBackfill (last 9 h, every 3 h) and,
+# above AUTOGAP_FREQ_MINUTES, by an automatic GapFill job.
 # 9 h: an API outage of up to ~6 h is closed automatically by the next run.
 # Note: the source itself has a short gap (null values) every day shortly
 # before midnight UTC; those seconds are never published and cannot be loaded.
@@ -414,6 +420,7 @@ def FrequencyIngest(timer: func.TimerRequest) -> None:
     events = [e for e in _frequency_events(envelope) if e["ts"] not in _freq_sent]
 
     sent = send_to_eventstream(events)
+    note_success("frequency")
     _freq_sent.update(e["ts"] for e in events)
     # Limit the in-memory cache to the current window
     cutoff = (window_start - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -423,49 +430,61 @@ def FrequencyIngest(timer: func.TimerRequest) -> None:
 
 
 # ---------------------------------------------------------------------------
-# GapFill – reload a fixed time range after a longer outage (every 5 minutes)
+# GapFill – reload a time range after a longer outage (every 5 minutes)
 # ---------------------------------------------------------------------------
-# Only active while GAPFILL_FROM and GAPFILL_TO are set (UTC, e.g.
-# 2026-12-23T23:00Z). EnergyBackfill always counts back from "now" and asks
-# for the whole range in one request – after a long outage that runs into the
-# read timeout. GapFill splits the range into small chunks:
+# EnergyBackfill always counts back from "now" and asks for the whole range in
+# one request – after a long outage that runs into the read timeout. GapFill
+# loads a range ("job") in small chunks:
 #   public_power   GAPFILL_ENERGY_HOURS (default 6 h) per request
 #   cbpf, price    one local day per request
 #   frequency      GAPFILL_FREQ_HOURS (default 1 h) per request
-# Every chunk is sent right away; a failed chunk is skipped and tried again
-# in the next run. A run stops after GAPFILL_BUDGET_SECONDS
-# and the next run continues with the next chunk (progress is kept in the
-# instance's memory; after a restart it starts again at GAPFILL_FROM –
-# duplicates are removed by energy_latest and frequency_1s).
-# When the log says "GapFill complete", remove both settings again.
+# Jobs come from two sources:
+#   - automatic: FrequencyIngest and EnergyIngest note the time of their last
+#     successful run in the Function App storage. When the API answers again
+#     after a pause longer than AUTOGAP_FREQ_MINUTES (frequency) or
+#     AUTOGAP_ENERGY_HOURS (public_power, cbpf, price), they create a job for
+#     the missing range. No manual step is needed.
+#   - manual: GAPFILL_FROM and GAPFILL_TO (UTC, e.g. 2026-12-23T23:00Z), only
+#     for special cases.
+# Every chunk is sent right away; a failed chunk is skipped and tried again in
+# the next run and given up after GAPFILL_MAX_ATTEMPTS runs. A run stops after
+# GAPFILL_BUDGET_SECONDS and the next run continues. Progress is kept in blobs
+# (container "gapfill") in the Function App's own storage account
+# (AzureWebJobsStorage), so all instances share it – Flex Consumption runs the
+# timers on changing instances. Without storage, automatic jobs are off and a
+# manual job keeps its progress in /tmp (per instance). Duplicates are removed
+# by energy_latest and frequency_1s. While a job is open, EnergyBackfill pauses.
 GAPFILL_FROM = os.getenv("GAPFILL_FROM", "").strip()
 GAPFILL_TO = os.getenv("GAPFILL_TO", "").strip()
 GAPFILL_ENERGY_HOURS = int(os.getenv("GAPFILL_ENERGY_HOURS", "6"))
 GAPFILL_FREQ_HOURS = int(os.getenv("GAPFILL_FREQ_HOURS", "1"))
 GAPFILL_BUDGET_SECONDS = int(os.getenv("GAPFILL_BUDGET_SECONDS", "150"))
 GAPFILL_MAX_ATTEMPTS = int(os.getenv("GAPFILL_MAX_ATTEMPTS", "3"))
-# Which endpoints to reload, e.g. "frequency" if the energy data is already complete
+# Endpoints of a manual job, e.g. "frequency" if the energy data is already complete
 GAPFILL_ENDPOINTS = {e.strip() for e in os.getenv("GAPFILL_ENDPOINTS", "public_power,cbpf,price,frequency").split(",") if e.strip()}
+# Automatic jobs. FrequencyIngest covers the last 30 min on every run, EnergyIngest
+# the last ENERGY_LOOKBACK_HOURS – a shorter pause closes by itself.
+AUTOGAP_ENABLED = os.getenv("AUTOGAP_ENABLED", "true").strip().lower() not in ("false", "0", "no")
+AUTOGAP_FREQ_MINUTES = int(os.getenv("AUTOGAP_FREQ_MINUTES", "60"))
+AUTOGAP_ENERGY_HOURS = int(os.getenv("AUTOGAP_ENERGY_HOURS", str(LOOKBACK_HOURS)))
+AUTOGAP_MAX_DAYS = int(os.getenv("AUTOGAP_MAX_DAYS", "7"))  # longest range an automatic job reloads
+_AUTOGAP_STREAMS = {
+    "frequency": (["frequency"], timedelta(minutes=AUTOGAP_FREQ_MINUTES)),
+    "energy": (["public_power", "cbpf", "price"], timedelta(hours=AUTOGAP_ENERGY_HOURS)),
+}
 # A chunk can take up to 2 attempts x read timeout (+ 5 s pause each). A new chunk is only
 # started if that worst case still fits into functionTimeout (240 s) with a safety margin.
 _GAPFILL_LAST_START = min(GAPFILL_BUDGET_SECONDS, 225 - 2 * (HTTP_TIMEOUT[1] + 5))
-# Progress is kept in a blob in the Function App's own storage account (AzureWebJobsStorage),
-# so all instances share it (Flex Consumption runs the timer on changing instances).
-# If the storage cannot be reached, a file in /tmp is used as fallback (per instance).
-_GAPFILL_KEY = hashlib.sha1(
-    f"{GAPFILL_FROM}|{GAPFILL_TO}|{sorted(GAPFILL_ENDPOINTS)}".encode()).hexdigest()[:12]
-_GAPFILL_STATE = f"/tmp/gapfill_{_GAPFILL_KEY}.json"
+_MINUTE_FMT = "%Y-%m-%dT%H:%MZ"
 _GAPFILL_CONTAINER = "gapfill"
-_gapfill_done: set[str] = set()
-_gapfill_failures: dict[str, int] = {}
-_gapfill_blob = None  # cached BlobClient (or False if storage is not usable)
+_gapfill_storage = None  # cached ContainerClient (or False if storage is not usable)
 
 
-def _gapfill_blob_client():
-    """BlobClient for the progress blob – connection string or identity-based storage."""
-    global _gapfill_blob
-    if _gapfill_blob is not None:
-        return _gapfill_blob or None
+def _gapfill_container():
+    """ContainerClient for GapFill state – connection string or identity-based storage."""
+    global _gapfill_storage
+    if _gapfill_storage is not None:
+        return _gapfill_storage or None
     try:
         from azure.storage.blob import BlobServiceClient
         conn = os.getenv("AzureWebJobsStorage", "")
@@ -483,76 +502,128 @@ def _gapfill_blob_client():
             container.create_container()
         except Exception:  # already exists
             pass
-        _gapfill_blob = container.get_blob_client(f"{_GAPFILL_KEY}.json")
+        _gapfill_storage = container
     except Exception as error:
-        logging.warning("GapFill: storage for progress not usable (%s) – using /tmp", error)
-        _gapfill_blob = False
-    return _gapfill_blob or None
+        logging.warning("GapFill: storage not usable (%s) – automatic gap detection is off, "
+                        "progress is kept in /tmp", error)
+        _gapfill_storage = False
+    return _gapfill_storage or None
 
 
-def _gapfill_load() -> None:
-    raw = None
-    blob = _gapfill_blob_client()
-    if blob is not None:
+def _read_state(name: str) -> dict | None:
+    container = _gapfill_container()
+    if container is not None:
         try:
-            raw = blob.download_blob().readall()
+            return json.loads(container.get_blob_client(name).download_blob().readall())
         except Exception:
-            raw = None  # no progress yet
-    if raw is None:
-        try:
-            with open(_GAPFILL_STATE, "rb") as f:
-                raw = f.read()
-        except OSError:
-            return
+            pass  # not there yet (or not readable) – try the local file
     try:
-        state = json.loads(raw)
+        with open(f"/tmp/gapfill_{name}", "rb") as f:
+            return json.loads(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_state(name: str, data: dict, create_only: bool = False) -> bool:
+    """Saves a state blob. create_only: only if it does not exist yet (returns False then)."""
+    payload = json.dumps(data)
+    container = _gapfill_container()
+    if container is not None:
+        try:
+            container.get_blob_client(name).upload_blob(payload, overwrite=not create_only)
+            return True
+        except Exception as error:
+            if create_only:
+                return False  # exists already (e.g. created by another instance)
+            logging.warning("GapFill: could not save %s to storage: %s", name, error)
+    if create_only:
+        return False
+    try:
+        with open(f"/tmp/gapfill_{name}", "w", encoding="utf-8") as f:
+            f.write(payload)
+        return True
+    except OSError as error:
+        logging.warning("GapFill: could not save %s: %s", name, error)
+        return False
+
+
+def note_success(stream: str) -> None:
+    """Called after every successful FrequencyIngest / EnergyIngest run. If the
+    previous success is longer ago than the stream's threshold, the data of that
+    pause is missing – an automatic GapFill job is created for it."""
+    if not AUTOGAP_ENABLED or _gapfill_container() is None:
+        return
+    now = datetime.now(timezone.utc)
+    name = f"last_ok_{stream}.json"
+    previous = (_read_state(name) or {}).get("at")
+    _write_state(name, {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    if not previous:
+        return
+    try:
+        last = _parse_utc(previous)
     except ValueError:
         return
-    _gapfill_done.update(state.get("done", []))
-    for key, count in state.get("failures", {}).items():
-        _gapfill_failures[key] = max(count, _gapfill_failures.get(key, 0))
+    endpoints, threshold = _AUTOGAP_STREAMS[stream]
+    if now - last <= threshold:
+        return
+    start = max(last - timedelta(minutes=10), now - timedelta(days=AUTOGAP_MAX_DAYS))
+    # The id comes from the previous success, so two instances seeing the same pause
+    # create the same job only once.
+    job_id = "auto-" + hashlib.sha1(f"{stream}|{previous}".encode()).hexdigest()[:12]
+    job = {"source": f"auto {stream}", "from": start.strftime(_MINUTE_FMT),
+           "to": now.strftime(_MINUTE_FMT), "endpoints": endpoints,
+           "done": [], "failures": {}, "complete": False}
+    if _write_state(f"job-{job_id}.json", job, create_only=True):
+        logging.warning("GapFill: %s had no data from %s to %s – job created, GapFill reloads %s..%s",
+                        stream, previous, now.strftime("%Y-%m-%dT%H:%M:%SZ"), job["from"], job["to"])
 
 
-def _gapfill_save() -> None:
-    data = json.dumps({"done": sorted(_gapfill_done), "failures": _gapfill_failures})
-    blob = _gapfill_blob_client()
-    if blob is not None:
+def _gapfill_jobs() -> list[tuple[str, dict]]:
+    """All open jobs as (blob name, job), manual first, then automatic by start time."""
+    jobs = []
+    if GAPFILL_FROM and GAPFILL_TO:
         try:
-            blob.upload_blob(data, overwrite=True)
-            return
+            _parse_utc(GAPFILL_FROM), _parse_utc(GAPFILL_TO)
+            key = hashlib.sha1(
+                f"{GAPFILL_FROM}|{GAPFILL_TO}|{sorted(GAPFILL_ENDPOINTS)}".encode()).hexdigest()[:12]
+            job = {"source": "manual", "from": GAPFILL_FROM, "to": GAPFILL_TO,
+                   "endpoints": sorted(GAPFILL_ENDPOINTS), "done": [], "failures": {}, "complete": False}
+            saved = _read_state(f"{key}.json") or {}
+            for field in ("done", "failures", "complete"):
+                if field in saved:
+                    job[field] = saved[field]
+            jobs.append((f"{key}.json", job))
+        except ValueError:
+            logging.error("GapFill: GAPFILL_FROM/GAPFILL_TO are not valid UTC timestamps (%s, %s)",
+                          GAPFILL_FROM, GAPFILL_TO)
+    container = _gapfill_container()
+    if container is not None:
+        try:
+            names = [b.name for b in container.list_blobs(name_starts_with="job-auto-")]
         except Exception as error:
-            logging.warning("GapFill: could not save progress to storage: %s", error)
-    try:
-        with open(_GAPFILL_STATE, "w", encoding="utf-8") as f:
-            f.write(data)
-    except OSError as error:
-        logging.warning("GapFill: could not save progress: %s", error)
+            logging.warning("GapFill: could not list jobs: %s", error)
+            names = []
+        auto = [(n, _read_state(n)) for n in names]
+        jobs += sorted(((n, j) for n, j in auto if j), key=lambda item: item[1].get("from", ""))
+    return [(n, j) for n, j in jobs if not j.get("complete")]
 
 
 def gapfill_active() -> bool:
-    """True while a GapFill range is set and not complete yet (EnergyBackfill pauses then)."""
-    if not (GAPFILL_FROM and GAPFILL_TO):
-        return False
-    try:
-        chunks = _gapfill_chunks(_parse_utc(GAPFILL_FROM), _parse_utc(GAPFILL_TO))
-    except ValueError:
-        return False
-    _gapfill_load()
-    return any(c[0] not in _gapfill_done for c in chunks)
+    """True while a GapFill job is open (EnergyBackfill pauses then)."""
+    return bool(_gapfill_jobs())
 
 
 def _parse_utc(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
-def _gapfill_chunks(start: datetime, end: datetime) -> list[tuple[str, str, dict]]:
+def _gapfill_chunks(start: datetime, end: datetime, endpoints: set[str]) -> list[tuple[str, str, dict]]:
     """All requests for the range: (key, endpoint, params)."""
-    fmt = "%Y-%m-%dT%H:%MZ"
     chunks = []
     t = start
     while t < end:
         t2 = min(t + timedelta(hours=GAPFILL_ENERGY_HOURS), end)
-        chunks.append(("public_power", {"country": COUNTRY, "start": t.strftime(fmt), "end": t2.strftime(fmt)}))
+        chunks.append(("public_power", {"country": COUNTRY, "start": t.strftime(_MINUTE_FMT), "end": t2.strftime(_MINUTE_FMT)}))
         t = t2
     day, last_day = start.astimezone(LOCAL_TZ).date(), end.astimezone(LOCAL_TZ).date()
     while day <= last_day:
@@ -562,68 +633,76 @@ def _gapfill_chunks(start: datetime, end: datetime) -> list[tuple[str, str, dict
     t = start
     while t < end:
         t2 = min(t + timedelta(hours=GAPFILL_FREQ_HOURS), end)
-        chunks.append(("frequency", {"region": FREQ_REGION, "start": t.strftime(fmt), "end": t2.strftime(fmt)}))
+        chunks.append(("frequency", {"region": FREQ_REGION, "start": t.strftime(_MINUTE_FMT), "end": t2.strftime(_MINUTE_FMT)}))
         t = t2
     return [(f"{ep}|{json.dumps(par, sort_keys=True)}", ep, par) for ep, par in chunks
-            if ep in GAPFILL_ENDPOINTS]
+            if ep in endpoints]
 
 
 # Minute 2/7/12/..., second 40: offset from the other functions
 @app.timer_trigger(schedule="40 2/5 * * * *", arg_name="timer",
                    run_on_startup=False, use_monitor=True)
 def GapFill(timer: func.TimerRequest) -> None:
-    if not (GAPFILL_FROM and GAPFILL_TO):
-        return
-    try:
-        start, end = _parse_utc(GAPFILL_FROM), _parse_utc(GAPFILL_TO)
-    except ValueError:
-        logging.error("GapFill: GAPFILL_FROM/GAPFILL_TO are not valid UTC timestamps (%s, %s)",
-                      GAPFILL_FROM, GAPFILL_TO)
-        return
-
-    _gapfill_load()
-    chunks = _gapfill_chunks(start, end)
-    todo = [c for c in chunks if c[0] not in _gapfill_done]
-    if not todo:
-        logging.info("GapFill complete: %s..%s (%d chunks) – nothing left to do; GAPFILL_FROM/GAPFILL_TO can be removed",
-                     GAPFILL_FROM, GAPFILL_TO, len(chunks))
+    jobs = _gapfill_jobs()
+    if not jobs:
         return
 
     started = time.monotonic()
+    out_of_time = False
     with requests.Session() as session:
         session.headers["User-Agent"] = USER_AGENT
-        for key, endpoint, params in todo:
-            if time.monotonic() - started > _GAPFILL_LAST_START:
-                break
-            envelope = fetch_api(session, endpoint, params)
-            if envelope is None:
-                # Skip this chunk for now and go on with the next one, so one slow
-                # chunk does not block the rest. It is tried again in the next run.
-                # After GAPFILL_MAX_ATTEMPTS runs it is given up (e.g. the API has
-                # no data for that range at all), so GapFill can still complete.
-                _gapfill_failures[key] = _gapfill_failures.get(key, 0) + 1
-                if _gapfill_failures[key] >= GAPFILL_MAX_ATTEMPTS:
-                    _gapfill_done.add(key)
-                    logging.error("GapFill: %s %s failed %d times – giving up on this chunk",
-                                  endpoint, params, _gapfill_failures[key])
-                else:
-                    logging.warning("GapFill: %s %s failed – retry in the next run", endpoint, params)
-                _gapfill_save()
+        for name, job in jobs:
+            try:
+                chunks = _gapfill_chunks(_parse_utc(job["from"]), _parse_utc(job["to"]),
+                                         set(job.get("endpoints", [])))
+            except (KeyError, ValueError):
+                logging.error("GapFill: job %s is not valid – skipped", name)
                 continue
-            if endpoint == "frequency":
-                events = _frequency_events(envelope)
-            else:
-                events = envelope_to_events(envelope)
-                if endpoint == "price":
-                    for event in events:
-                        event["endpoint"] = "price"
-                        event["is_forecast"] = False
-            sent = send_to_eventstream(events)
-            _gapfill_done.add(key)
-            _gapfill_save()
-            logging.info("GapFill %s %s..%s: %d events sent", endpoint,
-                         params.get("start"), params.get("end"), sent)
+            done = set(job.get("done", []))
+            failures = job.setdefault("failures", {})
+            for key, endpoint, params in chunks:
+                if key in done:
+                    continue
+                if time.monotonic() - started > _GAPFILL_LAST_START:
+                    out_of_time = True
+                    break
+                envelope = fetch_api(session, endpoint, params)
+                if envelope is None:
+                    # Skip this chunk for now and go on with the next one, so one slow
+                    # chunk does not block the rest. It is tried again in the next run.
+                    # After GAPFILL_MAX_ATTEMPTS runs it is given up (e.g. the API has
+                    # no data for that range at all), so the job can still complete.
+                    failures[key] = failures.get(key, 0) + 1
+                    if failures[key] >= GAPFILL_MAX_ATTEMPTS:
+                        done.add(key)
+                        logging.error("GapFill: %s %s failed %d times – giving up on this chunk",
+                                      endpoint, params, failures[key])
+                    else:
+                        logging.warning("GapFill: %s %s failed – retry in the next run", endpoint, params)
+                else:
+                    if endpoint == "frequency":
+                        events = _frequency_events(envelope)
+                    else:
+                        events = envelope_to_events(envelope)
+                        if endpoint == "price":
+                            for event in events:
+                                event["endpoint"] = "price"
+                                event["is_forecast"] = False
+                    sent = send_to_eventstream(events)
+                    done.add(key)
+                    logging.info("GapFill %s %s..%s: %d events sent", endpoint,
+                                 params.get("start"), params.get("end"), sent)
+                job["done"] = sorted(done)
+                _write_state(name, job)
 
-    left = len([c for c in chunks if c[0] not in _gapfill_done])
-    logging.info("GapFill progress: %d of %d chunks done, %d left",
-                 len(chunks) - left, len(chunks), left)
+            left = len([c for c in chunks if c[0] not in done])
+            if left == 0:
+                job["complete"] = True
+                _write_state(name, job)
+                logging.info("GapFill complete: %s %s..%s (%d chunks)",
+                             job["source"], job["from"], job["to"], len(chunks))
+            else:
+                logging.info("GapFill progress: %s %s..%s – %d of %d chunks done, %d left",
+                             job["source"], job["from"], job["to"], len(chunks) - left, len(chunks), left)
+            if out_of_time:
+                break

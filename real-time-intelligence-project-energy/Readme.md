@@ -252,7 +252,7 @@ All functions live in `function_app.py` (Python programming model v2) and share 
 | **EnergyBackfill** | `45 2 */3 * * *` | `public_power` + `cbpf` of the last 3 days, `frequency` of the last 9 h | Energy-Charts corrects values for many hours after the first publication. The backfill re-sends them; `energy_latest` keeps the newest version. It also closes frequency gaps after restarts and API outages of up to about 6 hours (9 h window, run every 3 h). |
 | **EnergyPriceIngest** | `15 1/15 * * * *` | `price` DE-LU, today + tomorrow | Tomorrow's prices appear once the auction is published (~13:00 local time) and are in the Eventhouse at most 15 minutes later. |
 | **FrequencyIngest** | `50 * * * * *` | `frequency`, overlapping 30-min window | Sends only seconds that have not been sent yet (in-memory set per instance). After a restart the window is sent again; duplicates are removed by `frequency_1s`. |
-| **GapFill** | `40 2/5 * * * *` | only while `GAPFILL_FROM` / `GAPFILL_TO` are set: `public_power` (6 h chunks), `cbpf` + `price` (1 day), `frequency` (1 h chunks) | Closes gaps after API outages longer than EnergyBackfill covers. EnergyBackfill asks for the whole range in one request, which runs into the read timeout after a long outage. GapFill loads small chunks, sends each one right away and continues in the next run (max. 150 s per run). |
+| **GapFill** | `40 2/5 * * * *` | only after a longer outage: `public_power` (6 h chunks), `cbpf` + `price` (1 day), `frequency` (1 h chunks) | Closes gaps after API outages by itself. FrequencyIngest and EnergyIngest save the time of their last success in the Function App storage; after a pause of more than 60 min (frequency) / 6 h (energy) they create a job for the missing range. EnergyBackfill asks for the whole range in one request, which runs into the read timeout after a long outage. GapFill loads small chunks, sends each one right away and continues in the next run (max. 150 s per run). |
 
 The seconds offsets (30 / 45 / 15 / 50) keep the functions from calling the API at the same
 moment, and keep EnergyIngest away from the OpenSky function in the same app.
@@ -270,18 +270,21 @@ moment, and keep EnergyIngest away from the OpenSky function in the same app.
 | `FREQUENCY_WINDOW_MINUTES` | `30` | Overlapping window of FrequencyIngest |
 | `FREQUENCY_BACKFILL_HOURS` | `9` | Frequency hours reloaded by EnergyBackfill (covers API outages of up to ~6 h) |
 | `HTTP_READ_TIMEOUT` | `25` | Read timeout per API request in seconds; raise it (e.g. `60`) while the API is slow |
-| `GAPFILL_FROM` / `GAPFILL_TO` | – (empty) | UTC range for GapFill, e.g. `2026-12-23T23:00Z` / `2026-12-27T06:00Z`. Empty = GapFill does nothing. Delete both after `GapFill complete` |
+| `AUTOGAP_ENABLED` | `true` | Automatic gap detection (needs the Function App storage) |
+| `AUTOGAP_FREQ_MINUTES` / `AUTOGAP_ENERGY_HOURS` | `60` / `6` | Pause after which a GapFill job is created for frequency / energy |
+| `AUTOGAP_MAX_DAYS` | `7` | Longest range an automatic job reloads |
+| `GAPFILL_FROM` / `GAPFILL_TO` | – (empty) | Optional manual UTC range for special cases, e.g. `2026-12-23T23:00Z` / `2026-12-27T06:00Z` |
 | `GAPFILL_ENERGY_HOURS` / `GAPFILL_FREQ_HOURS` | `6` / `1` | Chunk size of GapFill for public_power / frequency |
 | `GAPFILL_BUDGET_SECONDS` | `150` | Time per GapFill run before it stops and continues in the next run |
-| `GAPFILL_ENDPOINTS` | `public_power,cbpf,price,frequency` | Endpoints GapFill reloads, e.g. only `frequency` |
+| `GAPFILL_ENDPOINTS` | `public_power,cbpf,price,frequency` | Endpoints of a manual range, e.g. only `frequency` |
 
 All settings except the connection string are optional; the defaults are built into the code.
 
 **After a long API outage** (example: Energy-Charts returned HTTP 503 from 24 to 27 Dec 2026):
-find the gap with a count per day in `energy_raw` and `frequency_raw`, set `GAPFILL_FROM` /
-`GAPFILL_TO` (and `HTTP_READ_TIMEOUT` = `60`), watch `GapFill progress: x of y chunks done` in
-Application Insights. Progress is shared through a blob in the Function App storage; EnergyBackfill pauses while GapFill runs. After `GapFill complete` nothing more happens (removing the settings is optional). Details:
-[energy-ingest/README.md](energy-ingest/README.md#close-a-gap-after-a-longer-api-outage).
+nothing has to be done by hand. When the API answers again, FrequencyIngest / EnergyIngest create a
+GapFill job for the missing range, GapFill loads it in small chunks and logs `GapFill complete`.
+EnergyBackfill pauses meanwhile. Details:
+[energy-ingest/README.md](energy-ingest/README.md#gaps-after-a-longer-api-outage-automatic).
 
 `host.json` sets `functionTimeout` to **4 minutes**. Timer triggers never run the same function
 twice in parallel – a hanging run would block all following runs of that function. The timeout
