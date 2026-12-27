@@ -424,17 +424,18 @@ def FrequencyIngest(timer: func.TimerRequest) -> None:
 # 2026-12-23T23:00Z). EnergyBackfill always counts back from "now" and asks
 # for the whole range in one request – after a long outage that runs into the
 # read timeout. GapFill splits the range into small chunks:
-#   public_power   GAPFILL_ENERGY_HOURS (default 12 h) per request
+#   public_power   GAPFILL_ENERGY_HOURS (default 6 h) per request
 #   cbpf, price    one local day per request
 #   frequency      GAPFILL_FREQ_HOURS (default 1 h) per request
-# Every chunk is sent right away. A run stops after GAPFILL_BUDGET_SECONDS
+# Every chunk is sent right away; a failed chunk is skipped and tried again
+# in the next run. A run stops after GAPFILL_BUDGET_SECONDS
 # and the next run continues with the next chunk (progress is kept in the
 # instance's memory; after a restart it starts again at GAPFILL_FROM –
 # duplicates are removed by energy_latest and frequency_1s).
 # When the log says "GapFill complete", remove both settings again.
 GAPFILL_FROM = os.getenv("GAPFILL_FROM", "").strip()
 GAPFILL_TO = os.getenv("GAPFILL_TO", "").strip()
-GAPFILL_ENERGY_HOURS = int(os.getenv("GAPFILL_ENERGY_HOURS", "12"))
+GAPFILL_ENERGY_HOURS = int(os.getenv("GAPFILL_ENERGY_HOURS", "6"))
 GAPFILL_FREQ_HOURS = int(os.getenv("GAPFILL_FREQ_HOURS", "1"))
 GAPFILL_BUDGET_SECONDS = int(os.getenv("GAPFILL_BUDGET_SECONDS", "150"))
 _gapfill_done: set[str] = set()
@@ -494,8 +495,10 @@ def GapFill(timer: func.TimerRequest) -> None:
                 break
             envelope = fetch_api(session, endpoint, params)
             if envelope is None:
+                # Skip this chunk for now and go on with the next one, so one slow
+                # chunk does not block the rest. It is tried again in the next run.
                 logging.warning("GapFill: %s %s failed – retry in the next run", endpoint, params)
-                break
+                continue
             if endpoint == "frequency":
                 events = _frequency_events(envelope)
             else:

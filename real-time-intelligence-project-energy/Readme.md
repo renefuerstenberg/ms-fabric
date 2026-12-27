@@ -252,7 +252,7 @@ All functions live in `function_app.py` (Python programming model v2) and share 
 | **EnergyBackfill** | `45 2 */3 * * *` | `public_power` + `cbpf` of the last 3 days, `frequency` of the last 9 h | Energy-Charts corrects values for many hours after the first publication. The backfill re-sends them; `energy_latest` keeps the newest version. It also closes frequency gaps after restarts and API outages of up to about 6 hours (9 h window, run every 3 h). |
 | **EnergyPriceIngest** | `15 1/15 * * * *` | `price` DE-LU, today + tomorrow | Tomorrow's prices appear once the auction is published (~13:00 local time) and are in the Eventhouse at most 15 minutes later. |
 | **FrequencyIngest** | `50 * * * * *` | `frequency`, overlapping 30-min window | Sends only seconds that have not been sent yet (in-memory set per instance). After a restart the window is sent again; duplicates are removed by `frequency_1s`. |
-| **GapFill** | `40 2/5 * * * *` | only while `GAPFILL_FROM` / `GAPFILL_TO` are set: `public_power` (12 h chunks), `cbpf` + `price` (1 day), `frequency` (1 h chunks) | Closes gaps after API outages longer than EnergyBackfill covers. EnergyBackfill asks for the whole range in one request, which runs into the read timeout after a long outage. GapFill loads small chunks, sends each one right away and continues in the next run (max. 150 s per run). |
+| **GapFill** | `40 2/5 * * * *` | only while `GAPFILL_FROM` / `GAPFILL_TO` are set: `public_power` (6 h chunks), `cbpf` + `price` (1 day), `frequency` (1 h chunks) | Closes gaps after API outages longer than EnergyBackfill covers. EnergyBackfill asks for the whole range in one request, which runs into the read timeout after a long outage. GapFill loads small chunks, sends each one right away and continues in the next run (max. 150 s per run). |
 
 The seconds offsets (30 / 45 / 15 / 50) keep the functions from calling the API at the same
 moment, and keep EnergyIngest away from the OpenSky function in the same app.
@@ -271,7 +271,7 @@ moment, and keep EnergyIngest away from the OpenSky function in the same app.
 | `FREQUENCY_BACKFILL_HOURS` | `9` | Frequency hours reloaded by EnergyBackfill (covers API outages of up to ~6 h) |
 | `HTTP_READ_TIMEOUT` | `25` | Read timeout per API request in seconds; raise it (e.g. `60`) while the API is slow |
 | `GAPFILL_FROM` / `GAPFILL_TO` | – (empty) | UTC range for GapFill, e.g. `2026-12-23T23:00Z` / `2026-12-27T06:00Z`. Empty = GapFill does nothing. Delete both after `GapFill complete` |
-| `GAPFILL_ENERGY_HOURS` / `GAPFILL_FREQ_HOURS` | `12` / `1` | Chunk size of GapFill for public_power / frequency |
+| `GAPFILL_ENERGY_HOURS` / `GAPFILL_FREQ_HOURS` | `6` / `1` | Chunk size of GapFill for public_power / frequency |
 | `GAPFILL_BUDGET_SECONDS` | `150` | Time per GapFill run before it stops and continues in the next run |
 
 All settings except the connection string are optional; the defaults are built into the code.
