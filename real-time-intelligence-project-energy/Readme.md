@@ -81,6 +81,7 @@ flowchart LR
         F2["EnergyBackfill<br/>every 3 h"]
         F3["EnergyPriceIngest<br/>every 15 min"]
         F4["FrequencyIngest<br/>every minute"]
+        F5["GapFill<br/>only after outages"]
     end
 
     subgraph Fabric["Microsoft Fabric – workspace RTI Energy Germany"]
@@ -101,8 +102,8 @@ flowchart LR
         AG["Data agent Power Mix Agent<br/>NL2KQL via agent functions"]
     end
 
-    API --> F1 & F2 & F3 & F4
-    F1 & F2 & F3 & F4 -- "Event Hubs protocol (JSON)" --> ES
+    API --> F1 & F2 & F3 & F4 & F5
+    F1 & F2 & F3 & F4 & F5 -- "Event Hubs protocol (JSON)" --> ES
     ES --> FA --> T1 --> MV1
     ES --> FB --> T2 --> MV2 --> FN
     T2 --> MV3
@@ -251,6 +252,7 @@ All functions live in `function_app.py` (Python programming model v2) and share 
 | **EnergyBackfill** | `45 2 */3 * * *` | `public_power` + `cbpf` of the last 3 days, `frequency` of the last 9 h | Energy-Charts corrects values for many hours after the first publication. The backfill re-sends them; `energy_latest` keeps the newest version. It also closes frequency gaps after restarts and API outages of up to about 6 hours (9 h window, run every 3 h). |
 | **EnergyPriceIngest** | `15 1/15 * * * *` | `price` DE-LU, today + tomorrow | Tomorrow's prices appear once the auction is published (~13:00 local time) and are in the Eventhouse at most 15 minutes later. |
 | **FrequencyIngest** | `50 * * * * *` | `frequency`, overlapping 30-min window | Sends only seconds that have not been sent yet (in-memory set per instance). After a restart the window is sent again; duplicates are removed by `frequency_1s`. |
+| **GapFill** | `40 2/5 * * * *` | only while `GAPFILL_FROM` / `GAPFILL_TO` are set: `public_power` (12 h chunks), `cbpf` + `price` (1 day), `frequency` (1 h chunks) | Closes gaps after API outages longer than EnergyBackfill covers. EnergyBackfill asks for the whole range in one request, which runs into the read timeout after a long outage. GapFill loads small chunks, sends each one right away and continues in the next run (max. 150 s per run). |
 
 The seconds offsets (30 / 45 / 15 / 50) keep the functions from calling the API at the same
 moment, and keep EnergyIngest away from the OpenSky function in the same app.
@@ -267,8 +269,18 @@ moment, and keep EnergyIngest away from the OpenSky function in the same app.
 | `FREQUENCY_REGION` | `DE-Freiburg` | Measurement point of the grid frequency |
 | `FREQUENCY_WINDOW_MINUTES` | `30` | Overlapping window of FrequencyIngest |
 | `FREQUENCY_BACKFILL_HOURS` | `9` | Frequency hours reloaded by EnergyBackfill (covers API outages of up to ~6 h) |
+| `HTTP_READ_TIMEOUT` | `25` | Read timeout per API request in seconds; raise it (e.g. `60`) while the API is slow |
+| `GAPFILL_FROM` / `GAPFILL_TO` | – (empty) | UTC range for GapFill, e.g. `2026-12-23T23:00Z` / `2026-12-27T06:00Z`. Empty = GapFill does nothing. Delete both after `GapFill complete` |
+| `GAPFILL_ENERGY_HOURS` / `GAPFILL_FREQ_HOURS` | `12` / `1` | Chunk size of GapFill for public_power / frequency |
+| `GAPFILL_BUDGET_SECONDS` | `150` | Time per GapFill run before it stops and continues in the next run |
 
 All settings except the connection string are optional; the defaults are built into the code.
+
+**After a long API outage** (example: Energy-Charts returned HTTP 503 from 24 to 27 Dec 2026):
+find the gap with a count per day in `energy_raw` and `frequency_raw`, set `GAPFILL_FROM` /
+`GAPFILL_TO` (and `HTTP_READ_TIMEOUT` = `60`), watch `GapFill progress: x of y chunks done` in
+Application Insights and delete the settings after `GapFill complete`. Details:
+[energy-ingest/README.md](energy-ingest/README.md#close-a-gap-after-a-longer-api-outage).
 
 `host.json` sets `functionTimeout` to **4 minutes**. Timer triggers never run the same function
 twice in parallel – a hanging run would block all following runs of that function. The timeout
