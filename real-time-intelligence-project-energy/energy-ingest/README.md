@@ -58,5 +58,8 @@ After an outage of several days that runs into the read timeout. Use GapFill ins
    frequency (1 h) chunk by chunk. A failed chunk is skipped and tried again in the next run; after 3 failed runs (`GAPFILL_MAX_ATTEMPTS`) it is given up and logged as error `giving up on this chunk` – check those ranges afterwards. Progress shows in the log: `GapFill progress: 30 of 94 chunks done`.
 4. When the log says `GapFill complete`, delete `GAPFILL_FROM` and `GAPFILL_TO` (and `HTTP_READ_TIMEOUT`).
 
-Optional: `GAPFILL_ENERGY_HOURS`, `GAPFILL_FREQ_HOURS` (chunk size), `GAPFILL_BUDGET_SECONDS` (time per run, default 150 s;
-`functionTimeout` is 4 min).
+Optional: `GAPFILL_ENDPOINTS` (e.g. `frequency` if the energy data is already complete),
+`GAPFILL_ENERGY_HOURS`, `GAPFILL_FREQ_HOURS` (chunk size), `GAPFILL_BUDGET_SECONDS` (time per run, default 150 s).
+A new chunk is only started if a slow request (2 attempts x `HTTP_READ_TIMEOUT`) still fits into the
+`functionTimeout` of 4 min. Progress is kept in memory and in a file in `/tmp`, so it survives a restart
+of the Python worker; on a new instance GapFill starts again at `GAPFILL_FROM` (duplicates are harmless).

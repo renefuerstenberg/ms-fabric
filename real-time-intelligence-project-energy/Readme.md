@@ -273,6 +273,7 @@ moment, and keep EnergyIngest away from the OpenSky function in the same app.
 | `GAPFILL_FROM` / `GAPFILL_TO` | – (empty) | UTC range for GapFill, e.g. `2026-12-23T23:00Z` / `2026-12-27T06:00Z`. Empty = GapFill does nothing. Delete both after `GapFill complete` |
 | `GAPFILL_ENERGY_HOURS` / `GAPFILL_FREQ_HOURS` | `6` / `1` | Chunk size of GapFill for public_power / frequency |
 | `GAPFILL_BUDGET_SECONDS` | `150` | Time per GapFill run before it stops and continues in the next run |
+| `GAPFILL_ENDPOINTS` | `public_power,cbpf,price,frequency` | Endpoints GapFill reloads, e.g. only `frequency` |
 
 All settings except the connection string are optional; the defaults are built into the code.
 

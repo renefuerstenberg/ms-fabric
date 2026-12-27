@@ -35,6 +35,7 @@ Data source: Energy-Charts.info, license CC BY 4.0.
 Prices DE-LU: Bundesnetzagentur | SMARD.de, license CC BY 4.0.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -439,8 +440,35 @@ GAPFILL_ENERGY_HOURS = int(os.getenv("GAPFILL_ENERGY_HOURS", "6"))
 GAPFILL_FREQ_HOURS = int(os.getenv("GAPFILL_FREQ_HOURS", "1"))
 GAPFILL_BUDGET_SECONDS = int(os.getenv("GAPFILL_BUDGET_SECONDS", "150"))
 GAPFILL_MAX_ATTEMPTS = int(os.getenv("GAPFILL_MAX_ATTEMPTS", "3"))
+# Which endpoints to reload, e.g. "frequency" if the energy data is already complete
+GAPFILL_ENDPOINTS = {e.strip() for e in os.getenv("GAPFILL_ENDPOINTS", "public_power,cbpf,price,frequency").split(",") if e.strip()}
+# A chunk can take up to 2 attempts x read timeout (+ 5 s pause each). A new chunk is only
+# started if that worst case still fits into functionTimeout (240 s) with a safety margin.
+_GAPFILL_LAST_START = min(GAPFILL_BUDGET_SECONDS, 225 - 2 * (HTTP_TIMEOUT[1] + 5))
+# Progress is also written to a file in /tmp, so it survives a restart of the Python
+# worker (e.g. after a timeout) on the same instance.
+_GAPFILL_STATE = "/tmp/gapfill_" + hashlib.sha1(
+    f"{GAPFILL_FROM}|{GAPFILL_TO}|{sorted(GAPFILL_ENDPOINTS)}".encode()).hexdigest()[:12] + ".json"
 _gapfill_done: set[str] = set()
 _gapfill_failures: dict[str, int] = {}
+
+
+def _gapfill_load() -> None:
+    try:
+        with open(_GAPFILL_STATE, encoding="utf-8") as f:
+            state = json.load(f)
+        _gapfill_done.update(state.get("done", []))
+        _gapfill_failures.update(state.get("failures", {}))
+    except (OSError, ValueError):
+        pass
+
+
+def _gapfill_save() -> None:
+    try:
+        with open(_GAPFILL_STATE, "w", encoding="utf-8") as f:
+            json.dump({"done": sorted(_gapfill_done), "failures": _gapfill_failures}, f)
+    except OSError as error:
+        logging.warning("GapFill: could not save progress: %s", error)
 
 
 def _parse_utc(value: str) -> datetime:
@@ -466,7 +494,8 @@ def _gapfill_chunks(start: datetime, end: datetime) -> list[tuple[str, str, dict
         t2 = min(t + timedelta(hours=GAPFILL_FREQ_HOURS), end)
         chunks.append(("frequency", {"region": FREQ_REGION, "start": t.strftime(fmt), "end": t2.strftime(fmt)}))
         t = t2
-    return [(f"{ep}|{json.dumps(par, sort_keys=True)}", ep, par) for ep, par in chunks]
+    return [(f"{ep}|{json.dumps(par, sort_keys=True)}", ep, par) for ep, par in chunks
+            if ep in GAPFILL_ENDPOINTS]
 
 
 # Minute 2/7/12/..., second 40: offset from the other functions
@@ -482,6 +511,7 @@ def GapFill(timer: func.TimerRequest) -> None:
                       GAPFILL_FROM, GAPFILL_TO)
         return
 
+    _gapfill_load()
     chunks = _gapfill_chunks(start, end)
     todo = [c for c in chunks if c[0] not in _gapfill_done]
     if not todo:
@@ -493,7 +523,7 @@ def GapFill(timer: func.TimerRequest) -> None:
     with requests.Session() as session:
         session.headers["User-Agent"] = USER_AGENT
         for key, endpoint, params in todo:
-            if time.monotonic() - started > GAPFILL_BUDGET_SECONDS:
+            if time.monotonic() - started > _GAPFILL_LAST_START:
                 break
             envelope = fetch_api(session, endpoint, params)
             if envelope is None:
@@ -508,6 +538,7 @@ def GapFill(timer: func.TimerRequest) -> None:
                                   endpoint, params, _gapfill_failures[key])
                 else:
                     logging.warning("GapFill: %s %s failed – retry in the next run", endpoint, params)
+                _gapfill_save()
                 continue
             if endpoint == "frequency":
                 events = _frequency_events(envelope)
@@ -519,6 +550,7 @@ def GapFill(timer: func.TimerRequest) -> None:
                         event["is_forecast"] = False
             sent = send_to_eventstream(events)
             _gapfill_done.add(key)
+            _gapfill_save()
             logging.info("GapFill %s %s..%s: %d events sent", endpoint,
                          params.get("start"), params.get("end"), sent)
 
