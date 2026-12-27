@@ -55,7 +55,7 @@ After an outage of several days that runs into the read timeout. Use GapFill ins
 2. Set the app settings `GAPFILL_FROM` and `GAPFILL_TO`, e.g. `2026-12-23T23:00Z` and `2026-12-27T06:00Z`.
    Optional while the API is slow: `HTTP_READ_TIMEOUT` = `60`.
 3. GapFill runs every 5 minutes and loads public_power (6 h), cbpf and price (1 day) and
-   frequency (1 h) chunk by chunk. A failed chunk is skipped and tried again in the next run. Progress shows in the log: `GapFill progress: 30 of 94 chunks done`.
+   frequency (1 h) chunk by chunk. A failed chunk is skipped and tried again in the next run; after 3 failed runs (`GAPFILL_MAX_ATTEMPTS`) it is given up and logged as error `giving up on this chunk` – check those ranges afterwards. Progress shows in the log: `GapFill progress: 30 of 94 chunks done`.
 4. When the log says `GapFill complete`, delete `GAPFILL_FROM` and `GAPFILL_TO` (and `HTTP_READ_TIMEOUT`).
 
 Optional: `GAPFILL_ENERGY_HOURS`, `GAPFILL_FREQ_HOURS` (chunk size), `GAPFILL_BUDGET_SECONDS` (time per run, default 150 s;

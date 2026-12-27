@@ -438,7 +438,9 @@ GAPFILL_TO = os.getenv("GAPFILL_TO", "").strip()
 GAPFILL_ENERGY_HOURS = int(os.getenv("GAPFILL_ENERGY_HOURS", "6"))
 GAPFILL_FREQ_HOURS = int(os.getenv("GAPFILL_FREQ_HOURS", "1"))
 GAPFILL_BUDGET_SECONDS = int(os.getenv("GAPFILL_BUDGET_SECONDS", "150"))
+GAPFILL_MAX_ATTEMPTS = int(os.getenv("GAPFILL_MAX_ATTEMPTS", "3"))
 _gapfill_done: set[str] = set()
+_gapfill_failures: dict[str, int] = {}
 
 
 def _parse_utc(value: str) -> datetime:
@@ -497,7 +499,15 @@ def GapFill(timer: func.TimerRequest) -> None:
             if envelope is None:
                 # Skip this chunk for now and go on with the next one, so one slow
                 # chunk does not block the rest. It is tried again in the next run.
-                logging.warning("GapFill: %s %s failed – retry in the next run", endpoint, params)
+                # After GAPFILL_MAX_ATTEMPTS runs it is given up (e.g. the API has
+                # no data for that range at all), so GapFill can still complete.
+                _gapfill_failures[key] = _gapfill_failures.get(key, 0) + 1
+                if _gapfill_failures[key] >= GAPFILL_MAX_ATTEMPTS:
+                    _gapfill_done.add(key)
+                    logging.error("GapFill: %s %s failed %d times – giving up on this chunk",
+                                  endpoint, params, _gapfill_failures[key])
+                else:
+                    logging.warning("GapFill: %s %s failed – retry in the next run", endpoint, params)
                 continue
             if endpoint == "frequency":
                 events = _frequency_events(envelope)
