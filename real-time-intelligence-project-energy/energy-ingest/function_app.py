@@ -227,7 +227,7 @@ def EnergyIngest(timer: func.TimerRequest) -> None:
     end_day = today.isoformat()
 
     all_events: list[dict] = []
-    public_power_ok = False
+    power_until = None   # newest real public_power value in this run
     with requests.Session() as session:
         session.headers["User-Agent"] = USER_AGENT
         for endpoint, range_type in ENDPOINTS.items():
@@ -250,16 +250,17 @@ def EnergyIngest(timer: func.TimerRequest) -> None:
             if envelope.get("deprecated"):
                 logging.warning("Endpoint %s is marked as deprecated", endpoint)
 
-            if endpoint == "public_power":
-                public_power_ok = True
             events = envelope_to_events(envelope)
+            if endpoint == "public_power":
+                actual = [e["ts"] for e in events if not e["is_forecast"]]
+                if actual:
+                    power_until = _parse_utc(max(actual))
             logging.info("%s: %d values (available until %s)",
                          endpoint, len(events), envelope.get("available_until"))
             all_events.extend(events)
 
     sent = send_to_eventstream(all_events)
-    if public_power_ok:
-        note_success("energy")
+    note_data("energy", power_until, now - timedelta(hours=LOOKBACK_HOURS))
     logging.info("EnergyIngest finished: %d events sent to Eventstream", sent)
 
 
@@ -380,7 +381,7 @@ def EnergyPriceIngest(timer: func.TimerRequest) -> None:
 # delivers late are therefore still captured. After a restart the whole
 # window is sent again – duplicates are removed by frequency_1s.
 # Longer outages are repaired by EnergyBackfill (last 9 h, every 3 h) and,
-# above AUTOGAP_FREQ_MINUTES, by an automatic GapFill job.
+# longer ones by an automatic GapFill job (see GapFill).
 # 9 h: an API outage of up to ~6 h is closed automatically by the next run.
 # Note: the source itself has a short gap (null values) every day shortly
 # before midnight UTC; those seconds are never published and cannot be loaded.
@@ -417,10 +418,12 @@ def FrequencyIngest(timer: func.TimerRequest) -> None:
     if envelope is None:
         return
 
-    events = [e for e in _frequency_events(envelope) if e["ts"] not in _freq_sent]
+    all_freq = _frequency_events(envelope)
+    events = [e for e in all_freq if e["ts"] not in _freq_sent]
 
     sent = send_to_eventstream(events)
-    note_success("frequency")
+    note_data("frequency", _parse_utc(max(e["ts"] for e in all_freq)) if all_freq else None,
+              window_start)
     _freq_sent.update(e["ts"] for e in events)
     # Limit the in-memory cache to the current window
     cutoff = (window_start - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -439,11 +442,15 @@ def FrequencyIngest(timer: func.TimerRequest) -> None:
 #   cbpf, price    one local day per request
 #   frequency      GAPFILL_FREQ_HOURS (default 1 h) per request
 # Jobs come from two sources:
-#   - automatic: FrequencyIngest and EnergyIngest note the time of their last
-#     successful run in the Function App storage. When the API answers again
-#     after a pause longer than AUTOGAP_FREQ_MINUTES (frequency) or
-#     AUTOGAP_ENERGY_HOURS (public_power, cbpf, price), they create a job for
-#     the missing range. No manual step is needed.
+#   - automatic: FrequencyIngest and EnergyIngest save how far the data goes
+#     ("data_until" = newest real value received, not the time of the request)
+#     in the Function App storage. Each run only fetches a short window
+#     (frequency: last FREQUENCY_WINDOW_MINUTES, energy: last ENERGY_LOOKBACK_HOURS).
+#     When new data arrives and the saved data_until is older than the start of
+#     that window, the values in between are missing – they create a job for
+#     exactly that range. An API that answers with old data (or not at all) does
+#     not move data_until, so it does not matter how long the outage lasts.
+#     No manual step is needed.
 #   - manual: GAPFILL_FROM and GAPFILL_TO (UTC, e.g. 2026-12-23T23:00Z), only
 #     for special cases.
 # Every chunk is sent right away; a failed chunk is skipped and tried again in
@@ -465,12 +472,14 @@ GAPFILL_ENDPOINTS = {e.strip() for e in os.getenv("GAPFILL_ENDPOINTS", "public_p
 # Automatic jobs. FrequencyIngest covers the last 30 min on every run, EnergyIngest
 # the last ENERGY_LOOKBACK_HOURS – a shorter pause closes by itself.
 AUTOGAP_ENABLED = os.getenv("AUTOGAP_ENABLED", "true").strip().lower() not in ("false", "0", "no")
-AUTOGAP_FREQ_MINUTES = int(os.getenv("AUTOGAP_FREQ_MINUTES", "60"))
-AUTOGAP_ENERGY_HOURS = int(os.getenv("AUTOGAP_ENERGY_HOURS", str(LOOKBACK_HOURS)))
 AUTOGAP_MAX_DAYS = int(os.getenv("AUTOGAP_MAX_DAYS", "7"))  # longest range an automatic job reloads
+# Endpoints per stream, and how far back to start when only the old state format
+# ({"at": time of the last successful request}) is known. For energy that time can
+# be much later than the real data (the API answered with old data), so start 3 days
+# earlier; duplicates are harmless.
 _AUTOGAP_STREAMS = {
-    "frequency": (["frequency"], timedelta(minutes=AUTOGAP_FREQ_MINUTES)),
-    "energy": (["public_power", "cbpf", "price"], timedelta(hours=AUTOGAP_ENERGY_HOURS)),
+    "frequency": (["frequency"], timedelta(hours=1)),
+    "energy": (["public_power", "cbpf", "price"], timedelta(days=3)),
 }
 # A chunk can take up to 2 attempts x read timeout (+ 5 s pause each). A new chunk is only
 # started if that worst case still fits into functionTimeout (240 s) with a safety margin.
@@ -547,35 +556,49 @@ def _write_state(name: str, data: dict, create_only: bool = False) -> bool:
         return False
 
 
-def note_success(stream: str) -> None:
-    """Called after every successful FrequencyIngest / EnergyIngest run. If the
-    previous success is longer ago than the stream's threshold, the data of that
-    pause is missing – an automatic GapFill job is created for it."""
-    if not AUTOGAP_ENABLED or _gapfill_container() is None:
+def note_data(stream: str, data_until: datetime | None, window_start: datetime) -> None:
+    """Called after every FrequencyIngest / EnergyIngest run that sent its data.
+    data_until: newest real (not forecast) value in this response, None if empty.
+    window_start: start of the range this run asked for.
+    If the saved data_until is older than window_start, the values in between are
+    missing – an automatic GapFill job is created for that range."""
+    if not AUTOGAP_ENABLED or data_until is None or _gapfill_container() is None:
         return
-    now = datetime.now(timezone.utc)
+    endpoints, legacy_margin = _AUTOGAP_STREAMS[stream]
     name = f"last_ok_{stream}.json"
-    previous = (_read_state(name) or {}).get("at")
-    _write_state(name, {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ")})
-    if not previous:
-        return
+    state = _read_state(name) or {}
+    previous = None
     try:
-        last = _parse_utc(previous)
+        if state.get("data_until"):
+            previous = _parse_utc(state["data_until"])
+        elif state.get("at"):  # old format: time of the last successful request
+            previous = _parse_utc(state["at"]) - legacy_margin
     except ValueError:
-        return
-    endpoints, threshold = _AUTOGAP_STREAMS[stream]
-    if now - last <= threshold:
-        return
-    start = max(last - timedelta(minutes=10), now - timedelta(days=AUTOGAP_MAX_DAYS))
-    # The id comes from the previous success, so two instances seeing the same pause
-    # create the same job only once.
-    job_id = "auto-" + hashlib.sha1(f"{stream}|{previous}".encode()).hexdigest()[:12]
+        previous = None
+    if previous is not None and data_until <= previous:
+        return  # nothing new (e.g. the API answered with old data) – keep the state
+    _write_state(name, {"data_until": data_until.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    if previous is None or previous >= window_start - timedelta(minutes=5):
+        return  # first run, or this run's window covers the time since the last data
+    now = datetime.now(timezone.utc)
+    start = max(previous - timedelta(minutes=10), now - timedelta(days=AUTOGAP_MAX_DAYS))
+    end = window_start + timedelta(minutes=10)
+    # The id comes from the previous data_until, so two instances that see the same
+    # gap create the job only once.
+    key = previous.strftime("%Y-%m-%dT%H:%M:%SZ")
+    job_id = "auto-" + hashlib.sha1(f"{stream}|{key}".encode()).hexdigest()[:12]
     job = {"source": f"auto {stream}", "from": start.strftime(_MINUTE_FMT),
-           "to": now.strftime(_MINUTE_FMT), "endpoints": endpoints,
+           "to": end.strftime(_MINUTE_FMT), "endpoints": endpoints,
            "done": [], "failures": {}, "complete": False}
+    for _, open_job in _gapfill_jobs():
+        if (open_job.get("source") == job["source"] and open_job.get("from", "") <= job["from"]
+                and open_job.get("to", "") >= job["to"]):
+            return  # an open job already covers this range
     if _write_state(f"job-{job_id}.json", job, create_only=True):
-        logging.warning("GapFill: %s had no data from %s to %s – job created, GapFill reloads %s..%s",
-                        stream, previous, now.strftime("%Y-%m-%dT%H:%M:%SZ"), job["from"], job["to"])
+        logging.warning("GapFill: %s data stopped at %s and starts again at %s – job created, "
+                        "GapFill reloads %s..%s", stream, key,
+                        data_until.strftime("%Y-%m-%dT%H:%M:%SZ"), job["from"], job["to"])
 
 
 def _gapfill_jobs() -> list[tuple[str, dict]]:

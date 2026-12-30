@@ -52,19 +52,30 @@ FrequencyIngest and EnergyIngest cover only a short window on every run (30 min 
 EnergyBackfill asks for its whole range in one request, which runs into the read timeout after a
 long outage. GapFill closes such gaps by itself:
 
-1. After every successful run, FrequencyIngest and EnergyIngest (public_power) save the time in a
-   blob `last_ok_<stream>.json` (container `gapfill`) in the Function App's own storage account
-   (`AzureWebJobsStorage`).
-2. When the API answers again after a longer pause – frequency more than 60 min
-   (`AUTOGAP_FREQ_MINUTES`), energy more than 6 h (`AUTOGAP_ENERGY_HOURS`) – the function creates a
-   job `job-auto-<id>.json` for the missing range (at most 7 days back, `AUTOGAP_MAX_DAYS`).
-   Log: `GapFill: frequency had no data from … to … – job created`.
+1. After every run that sent data, FrequencyIngest and EnergyIngest save **how far the data goes**
+   (`data_until` = newest real value received – for energy the newest `public_power` value that is
+   not a forecast) in a blob `last_ok_<stream>.json` (container `gapfill`) in the Function App's own
+   storage account (`AzureWebJobsStorage`). It is the time of the data, not the time of the request:
+   if the API answers with old data or with errors, `data_until` does not move.
+2. When new data arrives and the saved `data_until` is older than the start of the window this run
+   asked for (frequency: last 30 min, energy: last 6 h), the values in between are missing. The
+   function creates a job `job-auto-<id>.json` for exactly that range (at most 7 days back,
+   `AUTOGAP_MAX_DAYS`), no matter how long the outage lasted. A job that an open job already
+   covers is not created again.
+   Log: `GapFill: energy data stopped at … and starts again at … – job created`.
 3. GapFill runs every 5 minutes and loads the range chunk by chunk: public_power (6 h), cbpf and
    price (1 day), frequency (1 h). A failed chunk is skipped and tried again in the next run; after
    3 failed runs (`GAPFILL_MAX_ATTEMPTS`) it is given up and logged as error `giving up on this chunk`.
    Progress: `GapFill progress: auto frequency … – 30 of 54 chunks done`.
+   Example (Dec 2026): `public_power` stopped on 27 Dec 22:30, the API then answered with old data
+   and later with HTTP 503 for three days. Counting the time of the request would have missed the
+   part where only old data came back; counting the time of the data does not.
 4. At the end the log says `GapFill complete` once. While a job is open, EnergyBackfill skips its
    runs, so both do not compete for the API rate limit.
+
+Old state files from before this change only hold `at` (time of the last successful request).
+They are read with a safety margin (energy 3 days, frequency 1 hour earlier) and then replaced by the
+new format; reloading a bit more is harmless because duplicates are removed.
 
 Nothing has to be done by hand. All instances share the state through the blobs – Flex Consumption
 runs the timers on changing instances. If the storage cannot be reached
