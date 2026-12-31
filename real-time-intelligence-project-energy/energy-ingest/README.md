@@ -68,10 +68,13 @@ long outage. GapFill closes such gaps by itself:
    - It only counts as a failed attempt if **other chunks of the same endpoint worked in the same
      run** – then the chunk itself is the problem. After 3 such attempts (`GAPFILL_MAX_ATTEMPTS`) it
      is given up (error `failed 3 times while the endpoint answered for other chunks`).
-   - If the whole endpoint does not answer (API outage, HTTP 503/504), nothing is counted: GapFill
-     tries at most 2 chunks of that endpoint per run, goes on with the other endpoints, and tries
-     again in the next run – until the API is back. Only after 48 h (`GAPFILL_GIVEUP_HOURS`) a chunk
+   - If the whole endpoint does not answer (API outage, HTTP 503/504), nothing is counted: after the
+     first failed chunk of that endpoint GapFill skips it for the rest of the run, goes on with the
+     other endpoints, and tries again in the next run – until the API is back. Only after 48 h (`GAPFILL_GIVEUP_HOURS`) a chunk
      is given up (error `still failing after 48 h`).
+   - Several open jobs take turns: the job that waited longest comes first (`last_run`), so a job
+     whose API does not answer cannot block the others (e.g. frequency gaps are filled while
+     `public_power` is still down).
    - Jobs from before this rule: chunks that were given up after 3 failed runs are tried again
      once, and a job that was marked complete because of that is opened again.
    Progress: `GapFill progress: auto frequency … – 30 of 54 chunks done`.

@@ -634,7 +634,10 @@ def _gapfill_jobs() -> list[tuple[str, dict]]:
         jobs += sorted(((n, j) for n, j in auto if j), key=lambda item: item[1].get("from", ""))
     for name, job in jobs:
         _upgrade_job(name, job)
-    return [(n, j) for n, j in jobs if not j.get("complete")]
+    open_jobs = [(n, j) for n, j in jobs if not j.get("complete")]
+    # The job that waited longest comes first, so a job whose API does not answer
+    # does not use up every run and the other jobs still get their turn.
+    return sorted(open_jobs, key=lambda item: (item[1].get("last_run", ""), item[1].get("from", "")))
 
 
 def _upgrade_job(name: str, job: dict) -> None:
@@ -713,14 +716,20 @@ def GapFill(timer: func.TimerRequest) -> None:
             failures = job.setdefault("failures", {})
             first_fail = job.setdefault("first_fail", {})
             failed_now: list[tuple[str, str, dict]] = []
+            attempted = False
             for key, endpoint, params in chunks:
                 if key in done:
                     continue
-                if endpoint not in answering and fail_streak.get(endpoint, 0) >= 2:
+                if endpoint not in answering and fail_streak.get(endpoint, 0) >= 1:
                     continue  # this endpoint does not answer right now – try the others
                 if time.monotonic() - started > _GAPFILL_LAST_START:
                     out_of_time = True
                     break
+                if not attempted:
+                    # mark the job as worked on (for the order of the next runs)
+                    attempted = True
+                    job["last_run"] = datetime.now(timezone.utc).isoformat()
+                    _write_state(name, job)
                 envelope = fetch_api(session, endpoint, params)
                 if envelope is None:
                     # Skip this chunk for now and go on with the next one, so one slow
