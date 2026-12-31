@@ -272,6 +272,7 @@ moment, and keep EnergyIngest away from the OpenSky function in the same app.
 | `HTTP_READ_TIMEOUT` | `25` | Read timeout per API request in seconds; raise it (e.g. `60`) while the API is slow |
 | `AUTOGAP_ENABLED` | `true` | Automatic gap detection (needs the Function App storage) |
 | `AUTOGAP_MAX_DAYS` | `7` | Longest range an automatic job reloads |
+| `GAPFILL_MAX_ATTEMPTS` / `GAPFILL_GIVEUP_HOURS` | `3` / `48` | A chunk is given up after 3 failed runs in which the endpoint worked for other chunks, or after 48 h if the whole endpoint does not answer (API outage) |
 | `GAPFILL_FROM` / `GAPFILL_TO` | – (empty) | Optional manual UTC range for special cases, e.g. `2026-12-23T23:00Z` / `2026-12-27T06:00Z` |
 | `GAPFILL_ENERGY_HOURS` / `GAPFILL_FREQ_HOURS` | `6` / `1` | Chunk size of GapFill for public_power / frequency |
 | `GAPFILL_BUDGET_SECONDS` | `150` | Time per GapFill run before it stops and continues in the next run |

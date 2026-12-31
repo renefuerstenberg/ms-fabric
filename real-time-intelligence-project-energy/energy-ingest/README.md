@@ -64,8 +64,16 @@ long outage. GapFill closes such gaps by itself:
    covers is not created again.
    Log: `GapFill: energy data stopped at … and starts again at … – job created`.
 3. GapFill runs every 5 minutes and loads the range chunk by chunk: public_power (6 h), cbpf and
-   price (1 day), frequency (1 h). A failed chunk is skipped and tried again in the next run; after
-   3 failed runs (`GAPFILL_MAX_ATTEMPTS`) it is given up and logged as error `giving up on this chunk`.
+   price (1 day), frequency (1 h). A failed chunk is skipped and tried again in the next run.
+   - It only counts as a failed attempt if **other chunks of the same endpoint worked in the same
+     run** – then the chunk itself is the problem. After 3 such attempts (`GAPFILL_MAX_ATTEMPTS`) it
+     is given up (error `failed 3 times while the endpoint answered for other chunks`).
+   - If the whole endpoint does not answer (API outage, HTTP 503/504), nothing is counted: GapFill
+     tries at most 2 chunks of that endpoint per run, goes on with the other endpoints, and tries
+     again in the next run – until the API is back. Only after 48 h (`GAPFILL_GIVEUP_HOURS`) a chunk
+     is given up (error `still failing after 48 h`).
+   - Jobs from before this rule: chunks that were given up after 3 failed runs are tried again
+     once, and a job that was marked complete because of that is opened again.
    Progress: `GapFill progress: auto frequency … – 30 of 54 chunks done`.
    Example (Dec 2026): `public_power` stopped on 27 Dec 22:30, the API then answered with old data
    and later with HTTP 503 for three days. Counting the time of the request would have missed the

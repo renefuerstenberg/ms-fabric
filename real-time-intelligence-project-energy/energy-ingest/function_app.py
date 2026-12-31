@@ -467,6 +467,10 @@ GAPFILL_ENERGY_HOURS = int(os.getenv("GAPFILL_ENERGY_HOURS", "6"))
 GAPFILL_FREQ_HOURS = int(os.getenv("GAPFILL_FREQ_HOURS", "1"))
 GAPFILL_BUDGET_SECONDS = int(os.getenv("GAPFILL_BUDGET_SECONDS", "150"))
 GAPFILL_MAX_ATTEMPTS = int(os.getenv("GAPFILL_MAX_ATTEMPTS", "3"))
+# A failed chunk only counts as an attempt if another chunk of the same endpoint worked in
+# the same run (then the chunk itself is the problem). If the whole endpoint does not answer,
+# it is an API outage: GapFill keeps trying, but gives up after GAPFILL_GIVEUP_HOURS.
+GAPFILL_GIVEUP_HOURS = int(os.getenv("GAPFILL_GIVEUP_HOURS", "48"))
 # Endpoints of a manual job, e.g. "frequency" if the energy data is already complete
 GAPFILL_ENDPOINTS = {e.strip() for e in os.getenv("GAPFILL_ENDPOINTS", "public_power,cbpf,price,frequency").split(",") if e.strip()}
 # Automatic jobs. FrequencyIngest covers the last 30 min on every run, EnergyIngest
@@ -590,7 +594,7 @@ def note_data(stream: str, data_until: datetime | None, window_start: datetime) 
     job_id = "auto-" + hashlib.sha1(f"{stream}|{key}".encode()).hexdigest()[:12]
     job = {"source": f"auto {stream}", "from": start.strftime(_MINUTE_FMT),
            "to": end.strftime(_MINUTE_FMT), "endpoints": endpoints,
-           "done": [], "failures": {}, "complete": False}
+           "done": [], "failures": {}, "complete": False, "v": 2}
     for _, open_job in _gapfill_jobs():
         if (open_job.get("source") == job["source"] and open_job.get("from", "") <= job["from"]
                 and open_job.get("to", "") >= job["to"]):
@@ -628,7 +632,29 @@ def _gapfill_jobs() -> list[tuple[str, dict]]:
             names = []
         auto = [(n, _read_state(n)) for n in names]
         jobs += sorted(((n, j) for n, j in auto if j), key=lambda item: item[1].get("from", ""))
+    for name, job in jobs:
+        _upgrade_job(name, job)
     return [(n, j) for n, j in jobs if not j.get("complete")]
+
+
+def _upgrade_job(name: str, job: dict) -> None:
+    """Jobs from before the outage-aware rule (no "v"): chunks that were given up after
+    GAPFILL_MAX_ATTEMPTS failed runs – possibly only because the whole API was down – are
+    tried again, and a job that was marked complete because of that is opened again."""
+    if job.get("v") == 2:
+        return
+    failures = job.get("failures", {})
+    done = set(job.get("done", []))
+    given_up = [k for k, n in failures.items() if n >= GAPFILL_MAX_ATTEMPTS and k in done]
+    for key in given_up:
+        done.discard(key)
+        failures.pop(key, None)
+    job["done"], job["failures"], job["v"] = sorted(done), failures, 2
+    if given_up:
+        job["complete"] = False
+        logging.info("GapFill: %s – %d chunks that were given up before are tried again",
+                     job.get("source", name), len(given_up))
+    _write_state(name, job)
 
 
 def gapfill_active() -> bool:
@@ -672,6 +698,8 @@ def GapFill(timer: func.TimerRequest) -> None:
 
     started = time.monotonic()
     out_of_time = False
+    answering: set[str] = set()   # endpoints with at least one working chunk in this run
+    fail_streak: dict[str, int] = {}
     with requests.Session() as session:
         session.headers["User-Agent"] = USER_AGENT
         for name, job in jobs:
@@ -683,26 +711,26 @@ def GapFill(timer: func.TimerRequest) -> None:
                 continue
             done = set(job.get("done", []))
             failures = job.setdefault("failures", {})
+            first_fail = job.setdefault("first_fail", {})
+            failed_now: list[tuple[str, str, dict]] = []
             for key, endpoint, params in chunks:
                 if key in done:
                     continue
+                if endpoint not in answering and fail_streak.get(endpoint, 0) >= 2:
+                    continue  # this endpoint does not answer right now – try the others
                 if time.monotonic() - started > _GAPFILL_LAST_START:
                     out_of_time = True
                     break
                 envelope = fetch_api(session, endpoint, params)
                 if envelope is None:
                     # Skip this chunk for now and go on with the next one, so one slow
-                    # chunk does not block the rest. It is tried again in the next run.
-                    # After GAPFILL_MAX_ATTEMPTS runs it is given up (e.g. the API has
-                    # no data for that range at all), so the job can still complete.
-                    failures[key] = failures.get(key, 0) + 1
-                    if failures[key] >= GAPFILL_MAX_ATTEMPTS:
-                        done.add(key)
-                        logging.error("GapFill: %s %s failed %d times – giving up on this chunk",
-                                      endpoint, params, failures[key])
-                    else:
-                        logging.warning("GapFill: %s %s failed – retry in the next run", endpoint, params)
+                    # chunk does not block the rest. Counted after the loop.
+                    fail_streak[endpoint] = fail_streak.get(endpoint, 0) + 1
+                    failed_now.append((key, endpoint, params))
+                    logging.warning("GapFill: %s %s failed – retry in the next run", endpoint, params)
                 else:
+                    answering.add(endpoint)
+                    fail_streak[endpoint] = 0
                     if endpoint == "frequency":
                         events = _frequency_events(envelope)
                     else:
@@ -715,6 +743,27 @@ def GapFill(timer: func.TimerRequest) -> None:
                     done.add(key)
                     logging.info("GapFill %s %s..%s: %d events sent", endpoint,
                                  params.get("start"), params.get("end"), sent)
+                job["done"] = sorted(done)
+                _write_state(name, job)
+
+            # Count the failures: only if the endpoint worked for other chunks in this run.
+            # Otherwise the API is down – keep trying, but not longer than GAPFILL_GIVEUP_HOURS.
+            now_utc = datetime.now(timezone.utc)
+            for key, endpoint, params in failed_now:
+                first_fail.setdefault(key, now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                waited = now_utc - _parse_utc(first_fail[key])
+                if endpoint in answering:
+                    failures[key] = failures.get(key, 0) + 1
+                if failures.get(key, 0) >= GAPFILL_MAX_ATTEMPTS:
+                    done.add(key)
+                    logging.error("GapFill: %s %s failed %d times while the endpoint answered "
+                                  "for other chunks – giving up on this chunk",
+                                  endpoint, params, failures[key])
+                elif waited > timedelta(hours=GAPFILL_GIVEUP_HOURS):
+                    done.add(key)
+                    logging.error("GapFill: %s %s still failing after %d h – giving up on this chunk",
+                                  endpoint, params, GAPFILL_GIVEUP_HOURS)
+            if failed_now:
                 job["done"] = sorted(done)
                 _write_state(name, job)
 
