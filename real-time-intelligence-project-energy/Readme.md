@@ -270,6 +270,8 @@ moment, and keep EnergyIngest away from the OpenSky function in the same app.
 | `FREQUENCY_WINDOW_MINUTES` | `30` | Overlapping window of FrequencyIngest |
 | `FREQUENCY_BACKFILL_HOURS` | `9` | Frequency hours reloaded by EnergyBackfill (covers API outages of up to ~6 h) |
 | `HTTP_READ_TIMEOUT` | `25` | Read timeout per API request in seconds; raise it (e.g. `60`) while the API is slow |
+| `API_PAUSE_MINUTES` | `10` | After a failed request, the live functions skip it for this long and then try once; `0` = off |
+| `ENERGY_BUDGET_SECONDS` | `120` | EnergyIngest starts no new request after this time and sends what it has |
 | `AUTOGAP_ENABLED` | `true` | Automatic gap detection (needs the Function App storage) |
 | `AUTOGAP_MAX_DAYS` | `7` | Longest range an automatic job reloads |
 | `GAPFILL_MAX_ATTEMPTS` / `GAPFILL_GIVEUP_HOURS` | `3` / `48` | A chunk is given up after 3 failed runs in which the endpoint worked for other chunks, or after 48 h if the whole endpoint does not answer (API outage) |
@@ -283,7 +285,9 @@ All settings except the connection string are optional; the defaults are built i
 **After a long API outage** (example: Energy-Charts returned HTTP 503 from 24 to 27 Dec 2026):
 nothing has to be done by hand. When the API answers again, FrequencyIngest / EnergyIngest create a
 GapFill job for the missing range, GapFill loads it in small chunks and logs `GapFill complete`.
-EnergyBackfill pauses meanwhile. Details:
+EnergyBackfill pauses meanwhile. During the outage the live functions pause a failing request
+for 10 minutes instead of waiting for the timeout every run, and EnergyIngest falls back to a request
+without a time range if only requests with a range fail. Details:
 [energy-ingest/README.md](energy-ingest/README.md#gaps-after-a-longer-api-outage-automatic).
 
 `host.json` sets `functionTimeout` to **4 minutes**. Timer triggers never run the same function

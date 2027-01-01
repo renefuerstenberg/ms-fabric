@@ -46,6 +46,28 @@ code – see `local.settings.json.example` and the table in [../Readme.md](../Re
 `local.settings.json` contains the connection string and must never be committed
 (it is listed in `.gitignore`).
 
+## During an API outage: pause and fallback
+
+While the API fails, every request waits for the read timeout, twice. That is execution time you
+pay for. The live functions (EnergyIngest, EnergyPriceIngest, FrequencyIngest) therefore do three things:
+
+1. **Pause after a failed request.** The request is skipped for 10 minutes (`API_PAUSE_MINUTES`),
+   then tried once. If it works, the pause ends. Requests with and without a time range are paused
+   separately. Log: `request failed – paused until …`, `paused since … – skipped until …` and
+   `answers again – pause ended`. The state is kept in blobs `pause-<endpoint>-range.json` /
+   `-plain.json` in the same container as the GapFill state. `API_PAUSE_MINUTES` = `0` switches it off.
+2. **Fallback without a time range.** If `public_power` or `cbpf` fails with a time range, EnergyIngest
+   asks again without one (the API then returns today). Example (1 Jan 2027): requests with
+   `start`/`end` ran into HTTP 504, the same request without a range answered at once. The live
+   dashboard stays current; the rest is loaded later by GapFill or EnergyBackfill. The dashboard
+   always shows the newest version of a value (`energy_latest`), so values from the fallback are
+   replaced when the normal request works again.
+3. **Time budget.** EnergyIngest starts no new request after 120 s (`ENERGY_BUDGET_SECONDS`) and sends
+   what it has, instead of being stopped by the `functionTimeout` of 4 min.
+
+GapFill and EnergyBackfill do not use the pause; they have their own rules (below). Nothing is lost:
+the live functions fetch overlapping windows, and a longer gap becomes a GapFill job.
+
 ## Gaps after a longer API outage (automatic)
 
 FrequencyIngest and EnergyIngest cover only a short window on every run (30 min / 6 h), and

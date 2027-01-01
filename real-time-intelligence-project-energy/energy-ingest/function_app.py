@@ -8,7 +8,7 @@ Eventhouse eh_1 (tables energy_raw and frequency_raw).
 
 Functions in this app (all timer triggers, schedules in UTC):
   - EnergyIngest       every 5 min   public_power, signal, cbpf
-  - EnergyBackfill     every 3 h     reloads public_power + cbpf (last 3 days)
+  - EnergyBackfill     every 3 h     reloads public_power + cbpf (last ENERGY_BACKFILL_DAYS)
                                      and frequency (last 9 h) to pick up late
                                      corrections and close gaps
   - EnergyPriceIngest  every 15 min  day-ahead prices DE-LU (today + tomorrow)
@@ -26,6 +26,9 @@ API endpoints used:
 
 Rate limit according to the API: 2 requests/min per endpoint (signal 20/min).
 HTTP 429 responses carry a Retry-After header, which is honored.
+During an API outage the live functions pause a failing request for
+API_PAUSE_MINUTES (see fetch_live), and EnergyIngest stops starting new
+requests after ENERGY_BUDGET_SECONDS, so runs stay short and cheap.
 
 Every single value becomes one event (long format). Deduplication of later
 API corrections happens in the Eventhouse (materialized views energy_latest
@@ -57,6 +60,8 @@ COUNTRY = os.getenv("ENERGY_COUNTRY", "de")
 # How far back every EnergyIngest run queries. Chosen generously so that
 # quarter-hours filled in or corrected later are picked up again.
 LOOKBACK_HOURS = int(os.getenv("ENERGY_LOOKBACK_HOURS", "6"))
+# EnergyIngest starts no new request after this many seconds (functionTimeout is 240 s)
+ENERGY_BUDGET_SECONDS = int(os.getenv("ENERGY_BUDGET_SECONDS", "120"))
 # (connect, read) in seconds – a hanging API connection must never block a run.
 # HTTP_READ_TIMEOUT can be raised for a while if the API is slow (e.g. after an outage).
 HTTP_TIMEOUT = (10, int(os.getenv("HTTP_READ_TIMEOUT", "25")))
@@ -79,12 +84,19 @@ ENDPOINTS = {
 # ---------------------------------------------------------------------------
 # HTTP request with 429 / Retry-After handling
 # ---------------------------------------------------------------------------
-def fetch_api(session: requests.Session, endpoint: str, params: dict) -> dict | None:
+_last_fetch_failed = False  # True if the last fetch_api call ended with errors/timeouts
+
+
+def fetch_api(session: requests.Session, endpoint: str, params: dict,
+              attempts: int = 2) -> dict | None:
     """Calls a v2 endpoint. Returns None if no data is available or the
-    request was not possible in this run."""
+    request was not possible in this run. After the call, _last_fetch_failed
+    says whether it failed (server/network errors), not just "no data"."""
+    global _last_fetch_failed
+    _last_fetch_failed = False
     url = f"{API_BASE_URL}/v2/{endpoint}"
 
-    for attempt in range(1, 3):
+    for attempt in range(1, attempts + 1):
         try:
             response = session.get(url, params=params, timeout=HTTP_TIMEOUT)
         except requests.RequestException as error:
@@ -119,6 +131,7 @@ def fetch_api(session: requests.Session, endpoint: str, params: dict) -> dict | 
         return None
 
     logging.error("%s: request failed after retries", endpoint)
+    _last_fetch_failed = True
     return None
 
 
@@ -208,6 +221,51 @@ def send_to_eventstream(events: list[dict]) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Pause after a failed request (live functions only)
+# ---------------------------------------------------------------------------
+# During an API outage every request waits for the read timeout, twice. For
+# FrequencyIngest (every minute) that is most of the execution time we pay for.
+# After a failed request, the live functions therefore skip that request for
+# API_PAUSE_MINUTES and then try it once (one attempt). If it works, the pause
+# ends. Requests with and without a time range are paused separately, because
+# the API can fail for one and still answer the other. The state is kept in the
+# same storage as the GapFill state, so all instances share it. GapFill and
+# EnergyBackfill do not use the pause; they have their own rules.
+# Nothing is lost: the live functions fetch overlapping windows, and a longer
+# gap becomes a GapFill job automatically.
+API_PAUSE_MINUTES = int(os.getenv("API_PAUSE_MINUTES", "10"))  # 0 = no pause
+
+
+def fetch_live(session: requests.Session, endpoint: str, params: dict) -> dict | None:
+    """fetch_api with a pause after a failed request (see above)."""
+    if API_PAUSE_MINUTES <= 0:
+        return fetch_api(session, endpoint, params)
+    name = f"pause-{endpoint}-{'range' if 'start' in params else 'plain'}.json"
+    state = _read_state(name) or {}
+    now = datetime.now(timezone.utc)
+    until = state.get("until")
+    if until and now < _parse_utc(until):
+        logging.info("%s (%s): paused since %s after failed requests – skipped until %s",
+                     endpoint, "with time range" if "start" in params else "without time range",
+                     state.get("since"), until)
+        return None
+    envelope = fetch_api(session, endpoint, params, attempts=1 if until else 2)
+    if _last_fetch_failed:
+        since = state.get("since") or now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        new_until = (now + timedelta(minutes=API_PAUSE_MINUTES)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _write_state(name, {"since": since, "until": new_until})
+        logging.warning("%s (%s): request failed – paused until %s (failing since %s)",
+                        endpoint, "with time range" if "start" in params else "without time range",
+                        new_until, since)
+    elif until:
+        _write_state(name, {})
+        logging.warning("%s (%s): answers again – pause ended (failing since %s)",
+                        endpoint, "with time range" if "start" in params else "without time range",
+                        state.get("since"))
+    return envelope
+
+
+# ---------------------------------------------------------------------------
 # EnergyIngest – main timer function (every 5 minutes)
 # ---------------------------------------------------------------------------
 # Second 30 instead of 0 so the run does not collide with the OpenSky function.
@@ -228,6 +286,18 @@ def EnergyIngest(timer: func.TimerRequest) -> None:
 
     all_events: list[dict] = []
     power_until = None   # newest real public_power value in this run
+    started = time.monotonic()
+
+    def in_budget(what: str) -> bool:
+        # A request can take up to 2 x (connect + read timeout) + pauses. A new one is
+        # only started while that still fits into functionTimeout (240 s) – the run
+        # then sends what it has instead of being stopped by the host.
+        if time.monotonic() - started <= ENERGY_BUDGET_SECONDS:
+            return True
+        logging.warning("EnergyIngest: time budget of %d s used up – %s skipped in this run",
+                        ENERGY_BUDGET_SECONDS, what)
+        return False
+
     with requests.Session() as session:
         session.headers["User-Agent"] = USER_AGENT
         for endpoint, range_type in ENDPOINTS.items():
@@ -237,14 +307,18 @@ def EnergyIngest(timer: func.TimerRequest) -> None:
             elif range_type == "days":
                 params.update({"start": start_day, "end": end_day})
 
-            envelope = fetch_api(session, endpoint, params)
-            if envelope is None and range_type == "days":
-                # Fallback: today only. The previous day may then be missing for
-                # this run, but it is fetched again on the next successful run
-                # and in any case by EnergyBackfill.
-                logging.warning("%s: request for day range %s..%s failed – "
-                                "falling back to today", endpoint, start_day, end_day)
-                envelope = fetch_api(session, endpoint, {"country": COUNTRY})
+            if not in_budget(endpoint):
+                continue
+            envelope = fetch_live(session, endpoint, params)
+            if envelope is None and range_type != "none" and in_budget(f"{endpoint} (today)"):
+                # Fallback: the same request without a time range (the API then returns
+                # today). During an outage, requests with a time range can fail while this
+                # one still works. Values outside today are fetched again later by the next
+                # normal run, EnergyBackfill or an automatic GapFill job.
+                logging.warning("%s: request for %s..%s failed – falling back to today",
+                                endpoint, *((start, end) if range_type == "timestamp"
+                                            else (start_day, end_day)))
+                envelope = fetch_live(session, endpoint, {"country": COUNTRY})
             if envelope is None:
                 continue
             if envelope.get("deprecated"):
@@ -350,12 +424,12 @@ def EnergyPriceIngest(timer: func.TimerRequest) -> None:
     with requests.Session() as session:
         session.headers["User-Agent"] = USER_AGENT
         # /price has no "country" parameter but the bidding zone "bzn"
-        envelope = fetch_api(session, "price",
-                             {"bzn": BIDDING_ZONE, "start": today.isoformat(),
-                              "end": tomorrow.isoformat()})
+        envelope = fetch_live(session, "price",
+                              {"bzn": BIDDING_ZONE, "start": today.isoformat(),
+                               "end": tomorrow.isoformat()})
         if envelope is None:
             logging.warning("EnergyPriceIngest: request today+tomorrow failed – falling back to today")
-            envelope = fetch_api(session, "price", {"bzn": BIDDING_ZONE})
+            envelope = fetch_live(session, "price", {"bzn": BIDDING_ZONE})
         if envelope is None:
             return
 
@@ -413,8 +487,8 @@ def FrequencyIngest(timer: func.TimerRequest) -> None:
 
     with requests.Session() as session:
         session.headers["User-Agent"] = USER_AGENT
-        envelope = fetch_api(session, "frequency",
-                             {"region": FREQ_REGION, "start": start, "end": end})
+        envelope = fetch_live(session, "frequency",
+                              {"region": FREQ_REGION, "start": start, "end": end})
     if envelope is None:
         return
 
