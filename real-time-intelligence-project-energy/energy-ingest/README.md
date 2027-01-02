@@ -62,6 +62,10 @@ pay for. The live functions (EnergyIngest, EnergyPriceIngest, FrequencyIngest) t
    dashboard stays current; the rest is loaded later by GapFill or EnergyBackfill. The dashboard
    always shows the newest version of a value (`energy_latest`), so values from the fallback are
    replaced when the normal request works again.
+   The request without a range only returns today (local time). The last 1–2 hours of the previous
+   day, which the API had not published yet at midnight, never come that way (seen on 1 Jan 2027:
+   20:45–23:00 UTC missing). So the first fallback of a day creates a GapFill job for the end of the
+   previous day (public_power: last 6 h, cbpf: whole day). Log: `came without a time range – job created`.
 3. **Time budget.** EnergyIngest starts no new request after 120 s (`ENERGY_BUDGET_SECONDS`) and sends
    what it has, instead of being stopped by the `functionTimeout` of 4 min.
 

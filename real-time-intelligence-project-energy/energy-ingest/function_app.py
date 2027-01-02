@@ -319,6 +319,8 @@ def EnergyIngest(timer: func.TimerRequest) -> None:
                                 endpoint, *((start, end) if range_type == "timestamp"
                                             else (start_day, end_day)))
                 envelope = fetch_live(session, endpoint, {"country": COUNTRY})
+                if envelope is not None:
+                    note_fallback(endpoint, today)
             if envelope is None:
                 continue
             if envelope.get("deprecated"):
@@ -677,6 +679,30 @@ def note_data(stream: str, data_until: datetime | None, window_start: datetime) 
         logging.warning("GapFill: %s data stopped at %s and starts again at %s – job created, "
                         "GapFill reloads %s..%s", stream, key,
                         data_until.strftime("%Y-%m-%dT%H:%M:%SZ"), job["from"], job["to"])
+
+
+def note_fallback(endpoint: str, today) -> None:
+    """Called when EnergyIngest had to use the request without a time range. That
+    request only returns today (local time). Values of the previous day that the API
+    had not published yet at midnight (about the last 1-2 h) never come that way, and
+    the gap is too short for note_data. So a GapFill job is created once per day for
+    the end of the previous day: public_power the last ENERGY_LOOKBACK_HOURS, cbpf the
+    whole previous day. GapFill loads it as soon as a request with a time range works."""
+    if not AUTOGAP_ENABLED or _gapfill_container() is None:
+        return
+    day_start = datetime.combine(today, datetime.min.time(), LOCAL_TZ).astimezone(timezone.utc)
+    if endpoint == "cbpf":
+        start = day_start - timedelta(days=1)
+    else:
+        start = day_start - timedelta(hours=LOOKBACK_HOURS)
+    end = day_start + timedelta(minutes=10)
+    job_id = "auto-" + hashlib.sha1(f"fallback|{endpoint}|{today.isoformat()}".encode()).hexdigest()[:12]
+    job = {"source": f"auto {endpoint} fallback", "from": start.strftime(_MINUTE_FMT),
+           "to": end.strftime(_MINUTE_FMT), "endpoints": [endpoint],
+           "done": [], "failures": {}, "complete": False, "v": 2}
+    if _write_state(f"job-{job_id}.json", job, create_only=True):
+        logging.warning("GapFill: %s came without a time range – job created for the end of the "
+                        "previous day, GapFill reloads %s..%s", endpoint, job["from"], job["to"])
 
 
 def _gapfill_jobs() -> list[tuple[str, dict]]:
