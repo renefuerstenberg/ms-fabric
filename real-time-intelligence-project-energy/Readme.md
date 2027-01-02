@@ -285,7 +285,7 @@ All settings except the connection string are optional; the defaults are built i
 **After a long API outage** (example: Energy-Charts returned HTTP 503 from 24 to 27 Dec 2026):
 nothing has to be done by hand. When the API answers again, FrequencyIngest / EnergyIngest create a
 GapFill job for the missing range, GapFill loads it in small chunks and logs `GapFill complete`.
-EnergyBackfill pauses meanwhile. During the outage the live functions pause a failing request
+EnergyBackfill pauses meanwhile (only for open energy jobs). During the outage the live functions pause a failing request
 for 10 minutes instead of waiting for the timeout every run, and EnergyIngest falls back to a request
 without a time range if only requests with a range fail. Details:
 [energy-ingest/README.md](energy-ingest/README.md#gaps-after-a-longer-api-outage-automatic).

@@ -366,9 +366,10 @@ BACKFILL_ENDPOINTS = ["public_power", "cbpf"]
 def EnergyBackfill(timer: func.TimerRequest) -> None:
     if timer.past_due:
         logging.warning("EnergyBackfill is running late")
-    if gapfill_active():
-        # Do not compete with GapFill for the API rate limit; GapFill loads the range anyway
-        logging.info("EnergyBackfill skipped – GapFill is still running")
+    if gapfill_active(BACKFILL_ENDPOINTS):
+        # Do not compete with GapFill for the API rate limit; GapFill loads the range anyway.
+        # Open frequency jobs do not stop it, so late corrections of the energy data still arrive.
+        logging.info("EnergyBackfill skipped – a GapFill job for energy data is still open")
         return
 
     today = datetime.now(timezone.utc).astimezone(LOCAL_TZ).date()
@@ -376,11 +377,17 @@ def EnergyBackfill(timer: func.TimerRequest) -> None:
     end_day = today.isoformat()
 
     all_events: list[dict] = []
+    started = time.monotonic()
     with requests.Session() as session:
         session.headers["User-Agent"] = USER_AGENT
         for endpoint in BACKFILL_ENDPOINTS:
+            if time.monotonic() - started > ENERGY_BUDGET_SECONDS:
+                logging.warning("EnergyBackfill: time budget used up – %s skipped", endpoint)
+                continue
             params = {"country": COUNTRY, "start": start_day, "end": end_day}
-            envelope = fetch_api(session, endpoint, params)
+            # fetch_live: while requests with a time range are paused, skip instead of
+            # waiting for the timeout (would not fit into functionTimeout for all three)
+            envelope = fetch_live(session, endpoint, params)
             if envelope is None:
                 logging.warning("EnergyBackfill: %s %s..%s failed – next attempt in 3 h",
                                 endpoint, start_day, end_day)
@@ -391,11 +398,16 @@ def EnergyBackfill(timer: func.TimerRequest) -> None:
             all_events.extend(events)
 
         # Reload the grid frequency of the last hours (repairs longer outages)
+        if time.monotonic() - started > ENERGY_BUDGET_SECONDS:
+            logging.warning("EnergyBackfill: time budget used up – frequency skipped")
+            sent = send_to_eventstream(all_events)
+            logging.info("EnergyBackfill finished: %d events sent to Eventstream", sent)
+            return
         now = datetime.now(timezone.utc)
         params = {"region": FREQ_REGION,
                   "start": (now - timedelta(hours=FREQ_BACKFILL_HOURS)).strftime("%Y-%m-%dT%H:%MZ"),
                   "end": now.strftime("%Y-%m-%dT%H:%MZ")}
-        envelope = fetch_api(session, "frequency", params)
+        envelope = fetch_live(session, "frequency", params)
         if envelope is None:
             logging.warning("EnergyBackfill: frequency failed – next attempt in 3 h")
         else:
@@ -542,7 +554,8 @@ def FrequencyIngest(timer: func.TimerRequest) -> None:
 # (AzureWebJobsStorage), so all instances share it – Flex Consumption runs the
 # timers on changing instances. Without storage, automatic jobs are off and a
 # manual job keeps its progress in /tmp (per instance). Duplicates are removed
-# by energy_latest and frequency_1s. While a job is open, EnergyBackfill pauses.
+# by energy_latest and frequency_1s. While a job for public_power or cbpf is open,
+# EnergyBackfill pauses (open frequency jobs do not stop it).
 GAPFILL_FROM = os.getenv("GAPFILL_FROM", "").strip()
 GAPFILL_TO = os.getenv("GAPFILL_TO", "").strip()
 GAPFILL_ENERGY_HOURS = int(os.getenv("GAPFILL_ENERGY_HOURS", "6"))
@@ -691,24 +704,22 @@ def note_fallback(endpoint: str, today) -> None:
     """Called when EnergyIngest had to use the request without a time range. That
     request only returns today (local time). Values of the previous day that the API
     had not published yet at midnight (about the last 1-2 h) never come that way, and
-    the gap is too short for note_data. So a GapFill job is created once per day for
-    the end of the previous day: public_power the last ENERGY_LOOKBACK_HOURS, cbpf the
-    whole previous day. GapFill loads it as soon as a request with a time range works."""
+    the gap is too short for note_data. Energy-Charts also corrects values of the previous
+    day after midnight (seen on 1 Jan 2027: load at 11:00 UTC first 46,851 MW, later
+    38,059 MW). So a GapFill job is created once per day for the whole previous day.
+    GapFill loads it as soon as a request with a time range works."""
     if not AUTOGAP_ENABLED or _gapfill_container() is None:
         return
     day_start = datetime.combine(today, datetime.min.time(), LOCAL_TZ).astimezone(timezone.utc)
-    if endpoint == "cbpf":
-        start = day_start - timedelta(days=1)
-    else:
-        start = day_start - timedelta(hours=LOOKBACK_HOURS)
+    start = day_start - timedelta(days=1)
     end = day_start + timedelta(minutes=10)
-    job_id = "auto-" + hashlib.sha1(f"fallback|{endpoint}|{today.isoformat()}".encode()).hexdigest()[:12]
+    job_id = "auto-" + hashlib.sha1(f"fallback-day|{endpoint}|{today.isoformat()}".encode()).hexdigest()[:12]
     job = {"source": f"auto {endpoint} fallback", "from": start.strftime(_MINUTE_FMT),
            "to": end.strftime(_MINUTE_FMT), "endpoints": [endpoint],
            "done": [], "failures": {}, "complete": False, "v": 2}
     if _write_state(f"job-{job_id}.json", job, create_only=True):
-        logging.warning("GapFill: %s came without a time range – job created for the end of the "
-                        "previous day, GapFill reloads %s..%s", endpoint, job["from"], job["to"])
+        logging.warning("GapFill: %s came without a time range – job created for the previous "
+                        "day, GapFill reloads %s..%s", endpoint, job["from"], job["to"])
 
 
 def _gapfill_jobs() -> list[tuple[str, dict]]:
@@ -766,9 +777,12 @@ def _upgrade_job(name: str, job: dict) -> None:
     _write_state(name, job)
 
 
-def gapfill_active() -> bool:
-    """True while a GapFill job is open (EnergyBackfill pauses then)."""
-    return bool(_gapfill_jobs())
+def gapfill_active(endpoints: list[str] | None = None) -> bool:
+    """True while a GapFill job is open – with endpoints: a job for one of these endpoints."""
+    jobs = _gapfill_jobs()
+    if endpoints is None:
+        return bool(jobs)
+    return any(set(job.get("endpoints", [])) & set(endpoints) for _, job in jobs)
 
 
 def _parse_utc(value: str) -> datetime:

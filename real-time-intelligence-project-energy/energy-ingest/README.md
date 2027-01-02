@@ -64,9 +64,11 @@ pay for. The live functions (EnergyIngest, EnergyPriceIngest, FrequencyIngest) t
    replaced when the normal request works again.
    The request without a range only returns today (local time). The last 1–2 hours of the previous
    day, which the API had not published yet at midnight, never come that way (seen on 1 Jan 2027:
-   20:45–23:00 UTC missing). So the first fallback of a day creates a GapFill job for the end of the
-   previous day (public_power: last 6 h, cbpf: whole day). Log: `came without a time range – job created`.
-3. **Time budget.** EnergyIngest starts no new request after 120 s (`ENERGY_BUDGET_SECONDS`) and sends
+   20:45–23:00 UTC missing). Energy-Charts also corrects values of the previous day after midnight
+   (same day: load at 11:00 UTC first 46,851 MW, later 38,059 MW on the website). So the first fallback
+   of a day creates a GapFill job for the whole previous day (public_power and cbpf). Log:
+   `came without a time range – job created`.
+3. **Time budget.** EnergyIngest and EnergyBackfill start no new request after 120 s (`ENERGY_BUDGET_SECONDS`) and send
    what it has, instead of being stopped by the `functionTimeout` of 4 min.
 
 GapFill and EnergyBackfill do not use the pause; they have their own rules (below). Nothing is lost:
@@ -107,8 +109,10 @@ long outage. GapFill closes such gaps by itself:
    Example (Dec 2026): `public_power` stopped on 27 Dec 22:30, the API then answered with old data
    and later with HTTP 503 for three days. Counting the time of the request would have missed the
    part where only old data came back; counting the time of the data does not.
-4. At the end the log says `GapFill complete` once. While a job is open, EnergyBackfill skips its
-   runs, so both do not compete for the API rate limit.
+4. At the end the log says `GapFill complete` once. While a job for `public_power` or `cbpf` is open,
+   EnergyBackfill skips its runs, so both do not compete for the API rate limit. Open frequency jobs
+   do not stop it, so late corrections of the energy data still arrive. EnergyBackfill uses the pause
+   of the live functions: while requests with a time range are paused, it skips them.
 
 Old state files from before this change only hold `at` (time of the last successful request).
 They are read with a safety margin (energy 3 days, frequency 1 hour earlier) and then replaced by the
