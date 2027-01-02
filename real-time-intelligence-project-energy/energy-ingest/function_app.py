@@ -42,6 +42,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -84,16 +85,21 @@ ENDPOINTS = {
 # ---------------------------------------------------------------------------
 # HTTP request with 429 / Retry-After handling
 # ---------------------------------------------------------------------------
-_last_fetch_failed = False  # True if the last fetch_api call ended with errors/timeouts
+# Whether the last fetch_api call of this thread ended with errors/timeouts. Per thread,
+# because the Python worker can run several timer functions at the same time.
+_fetch_state = threading.local()
+
+
+def last_fetch_failed() -> bool:
+    return getattr(_fetch_state, "failed", False)
 
 
 def fetch_api(session: requests.Session, endpoint: str, params: dict,
               attempts: int = 2) -> dict | None:
     """Calls a v2 endpoint. Returns None if no data is available or the
-    request was not possible in this run. After the call, _last_fetch_failed
+    request was not possible in this run. After the call, last_fetch_failed()
     says whether it failed (server/network errors), not just "no data"."""
-    global _last_fetch_failed
-    _last_fetch_failed = False
+    _fetch_state.failed = False
     url = f"{API_BASE_URL}/v2/{endpoint}"
 
     for attempt in range(1, attempts + 1):
@@ -131,7 +137,7 @@ def fetch_api(session: requests.Session, endpoint: str, params: dict,
         return None
 
     logging.error("%s: request failed after retries", endpoint)
-    _last_fetch_failed = True
+    _fetch_state.failed = True
     return None
 
 
@@ -250,7 +256,7 @@ def fetch_live(session: requests.Session, endpoint: str, params: dict) -> dict |
                      state.get("since"), until)
         return None
     envelope = fetch_api(session, endpoint, params, attempts=1 if until else 2)
-    if _last_fetch_failed:
+    if last_fetch_failed():
         since = state.get("since") or now.strftime("%Y-%m-%dT%H:%M:%SZ")
         new_until = (now + timedelta(minutes=API_PAUSE_MINUTES)).strftime("%Y-%m-%dT%H:%M:%SZ")
         _write_state(name, {"since": since, "until": new_until})
@@ -315,7 +321,7 @@ def EnergyIngest(timer: func.TimerRequest) -> None:
                 # today). During an outage, requests with a time range can fail while this
                 # one still works. Values outside today are fetched again later by the next
                 # normal run, EnergyBackfill or an automatic GapFill job.
-                logging.warning("%s: request for %s..%s failed – falling back to today",
+                logging.warning("%s: request for %s..%s failed or paused – falling back to today",
                                 endpoint, *((start, end) if range_type == "timestamp"
                                             else (start_day, end_day)))
                 envelope = fetch_live(session, endpoint, {"country": COUNTRY})
